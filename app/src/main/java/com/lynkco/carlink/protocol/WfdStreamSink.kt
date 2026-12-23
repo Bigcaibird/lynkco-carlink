@@ -1189,13 +1189,20 @@ class WfdStreamSink(
         }
     }
 
-    private fun buildDecoderFormat(codecW: Int, codecH: Int, targetFps: Int, lowLatencyHints: Boolean): MediaFormat {
+    private fun buildDecoderFormat(
+        codecW: Int,
+        codecH: Int,
+        targetFps: Int,
+        maxInputSize: Int,
+        operatingRate: Int,
+        lowLatencyHints: Boolean,
+    ): MediaFormat {
         return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, codecW, codecH).apply {
             setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
             if (lowLatencyHints) {
-                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                setInteger(MediaFormat.KEY_OPERATING_RATE, operatingRate)
                 setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
             }
             cachedSps?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
@@ -1204,14 +1211,28 @@ class WfdStreamSink(
     }
 
     private fun initCodecLocked(targetSurface: Surface, w: Int, h: Int) {
-        val codecW = 1920
-        val codecH = 1080
+        val isClusterLowBw = channelId == 2 && lowBandwidthClusterProvider()
+        val codecW = if (isClusterLowBw) 1280 else 1920
+        val codecH = if (isClusterLowBw) 480 else 1080
+        val maxInputSize = if (isClusterLowBw) 512 * 1024 else 2 * 1024 * 1024
         val targetFps = primaryFpsProvider().coerceIn(30, 60)
-        for (useLowLatencyHints in listOf(true, false)) {
+        // Avoid Short.MAX_VALUE (32767) which exhausts MSM8996 Venus VDEC concurrent budget and
+        // causes ch=2 to fail with 0xfffffff4 (ENOMEM) while ch=1 is active.
+        val operatingRate = if (isClusterLowBw) targetFps else (targetFps * 2).coerceAtMost(120)
+        val attempts = listOf(
+            Triple("hw-lowlat", null as String?, true),
+            Triple("hw-std", null as String?, false),
+            Triple("sw-fallback", "OMX.google.h264.decoder", false),
+        )
+        for ((tier, codecName, useLowLatencyHints) in attempts) {
             var mc: MediaCodec? = null
             try {
-                val format = buildDecoderFormat(codecW, codecH, targetFps, useLowLatencyHints)
-                mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val format = buildDecoderFormat(codecW, codecH, targetFps, maxInputSize, operatingRate, useLowLatencyHints)
+                mc = if (codecName != null) {
+                    MediaCodec.createByCodecName(codecName)
+                } else {
+                    MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                }
                 mc.configure(format, targetSurface, null, 0)
                 mc.start()
                 codec = mc
@@ -1222,8 +1243,8 @@ class WfdStreamSink(
                 keyframeRepairTracker.reset()
                 lastIdrFedMs = 0L
                 onLog(
-                    "WFD Sink[ch=$channelId] MediaCodec H.264 ready (${codecW}x${codecH}, " +
-                        "fps=$targetFps, lowLat=$useLowLatencyHints, csd=${cachedSps != null && cachedPps != null}, surface=$targetSurface)",
+                    "WFD Sink[ch=$channelId] MediaCodec H.264 ready (tier=$tier, ${codecW}x${codecH}, " +
+                        "fps=$targetFps, opRate=$operatingRate, lowLat=$useLowLatencyHints, csd=${cachedSps != null && cachedPps != null}, surface=$targetSurface)",
                 )
                 return
             } catch (t: Throwable) {
@@ -1231,10 +1252,10 @@ class WfdStreamSink(
                     mc?.release()
                 } catch (_: Throwable) {
                 }
-                if (useLowLatencyHints) {
-                    onLog("WFD Sink[ch=$channelId] MediaCodec low-latency init failed (${t.message}) -> retrying standard format")
+                if (tier != "sw-fallback") {
+                    onLog("WFD Sink[ch=$channelId] MediaCodec $tier init failed (${t.message}) -> trying next tier")
                 } else {
-                    onLog("WFD Sink[ch=$channelId] MediaCodec init failed: ${t.message}")
+                    onLog("WFD Sink[ch=$channelId] MediaCodec init failed (all tiers): ${t.message}")
                     releaseCodecLocked()
                 }
             }
