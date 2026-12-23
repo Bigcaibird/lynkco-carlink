@@ -372,4 +372,47 @@ class IccoaProtocolTest {
         assertEquals(1L, fields[18]!!.varint)
         assertEquals(240L, fields[24]!!.varint)
     }
+
+    @Test
+    fun naviSnapshotMergePreservesTbtWhenEmptyNavTrueFollows() {
+        val icon = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        val fullTbt = com.lynkco.carlink.carlink.NaviSnapshot(
+            navigating = true,
+            directionIcon = icon,
+            distance = "169",
+            distanceUnit = "米",
+            operation = "进入",
+            where = "江浦中路",
+            title1 = "剩余 5.2 公里",
+            title2 = "预计 12 分钟",
+            updatedAtMs = 1000L,
+        )
+        // Vivo follow-up status/ETA-only packet arriving 2ms later with empty TBT fields
+        val emptyFollowUp = com.lynkco.carlink.carlink.NaviSnapshot(
+            navigating = true,
+            directionIcon = null,
+            distance = "",
+            distanceUnit = "",
+            operation = "",
+            where = "",
+            title1 = "",
+            title2 = "预计 11 分钟",
+            updatedAtMs = 1002L,
+        )
+        val merged = fullTbt.mergeWith(emptyFollowUp)
+        assertTrue(merged.navigating)
+        assertEquals("169", merged.distance)
+        assertEquals("米", merged.distanceUnit)
+        assertEquals("进入", merged.operation)
+        assertEquals("江浦中路", merged.where)
+        assertArrayEquals(icon, merged.directionIcon)
+        assertEquals("剩余 5.2 公里", merged.title1)
+        assertEquals("预计 11 分钟", merged.title2)
+
+        // When navigation genuinely ends (nav=false), stale TBT must be cleared
+        val ended = merged.mergeWith(com.lynkco.carlink.carlink.NaviSnapshot(navigating = false, updatedAtMs = 2000L))
+        assertFalse(ended.navigating)
+        assertEquals("", ended.distance)
+        assertEquals("", ended.where)
+    }
 }

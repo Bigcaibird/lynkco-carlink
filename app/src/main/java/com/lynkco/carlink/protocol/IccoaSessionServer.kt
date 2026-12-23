@@ -717,7 +717,7 @@ class IccoaSessionServer(
             }
             IccoaProto.ControlMethod.NOTIFY_NAVIGATION_INFO -> {
                 val navi = IccoaProto.decodeNavigationInfo(frame.payload)
-                onLog("NAVI RX: nav=${navi.navigating} dist='${navi.distance}${navi.distanceUnit}' op='${navi.operation}' road='${navi.where}' icon=${navi.directionIcon?.size ?: 0}B")
+                onLog("NAVI RX: nav=${navi.navigating} dist='${navi.distance}${navi.distanceUnit}' op='${navi.operation}' road='${navi.where}' t1='${navi.title1}' t2='${navi.title2}' icon=${navi.directionIcon?.size ?: 0}B")
                 onNavigationReceived(navi)
             }
             IccoaProto.ControlMethod.DISCONNECT -> {

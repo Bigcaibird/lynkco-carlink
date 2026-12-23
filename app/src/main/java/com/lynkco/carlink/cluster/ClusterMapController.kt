@@ -91,6 +91,7 @@ class ClusterMapController(
                     cancelPendingNaviEndClose()
                     carLinkManager.switchVideoTarget(VideoTarget.CLUSTER)
                 } else {
+                    presentation?.renderNavi(carLinkManager.state.navi)
                     carLinkManager.switchVideoTarget(VideoTarget.CENTER)
                 }
             }
@@ -230,6 +231,7 @@ class ClusterMapController(
                 if (prefs.clusterMapMode == ClusterMapMode.VIDEO_MAP) {
                     carLinkManager.switchVideoTarget(VideoTarget.CLUSTER)
                 } else {
+                    presentation?.renderNavi(carLinkManager.state.navi)
                     carLinkManager.switchVideoTarget(VideoTarget.CENTER)
                 }
             } else {

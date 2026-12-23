@@ -25,7 +25,37 @@ data class NaviSnapshot(
     val title1: String = "",
     val title2: String = "",
     val updatedAtMs: Long = 0L,
-)
+) {
+    /**
+     * Vivo Jovi InCar frequently emits NOTIFY_NAVIGATION_INFO in pairs: a full TBT packet
+     * immediately followed (2–100ms later) by a `nav=true` status/ETA-only packet whose
+     * distance/operation/where/icon fields are empty. Preserve previous TBT fields while
+     * navigating instead of wiping the cluster TBT card back to the standby placeholder.
+     */
+    fun mergeWith(incoming: NaviSnapshot): NaviSnapshot {
+        if (!incoming.navigating) return incoming
+        if (!navigating) return incoming
+        val incomingHasTurn = incoming.distance.isNotBlank() ||
+            incoming.operation.isNotBlank() ||
+            incoming.where.isNotBlank()
+        val incomingIcon = incoming.directionIcon?.takeIf { it.isNotEmpty() }
+        return if (incomingHasTurn) {
+            incoming.copy(
+                directionIcon = incomingIcon ?: directionIcon,
+                title1 = incoming.title1.ifBlank { title1 },
+                title2 = incoming.title2.ifBlank { title2 },
+            )
+        } else {
+            copy(
+                navigating = true,
+                directionIcon = incomingIcon ?: directionIcon,
+                title1 = incoming.title1.ifBlank { title1 },
+                title2 = incoming.title2.ifBlank { title2 },
+                updatedAtMs = incoming.updatedAtMs,
+            )
+        }
+    }
+}
 
 data class CarLinkState(
     val phase: LinkPhase = LinkPhase.IDLE,

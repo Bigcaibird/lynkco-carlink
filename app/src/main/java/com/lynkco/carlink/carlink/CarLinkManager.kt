@@ -413,8 +413,9 @@ class CarLinkManager(
         },
         onNavigationReceived = { navi ->
             naviInfoSeenInSession = true
-            updateState { copy(navi = navi) }
-            clusterController?.onNavigationUpdated(navi)
+            val merged = state.navi.mergeWith(navi)
+            updateState { copy(navi = merged) }
+            clusterController?.onNavigationUpdated(merged)
         },
         onAudioStateChanged = { audioType, st ->
             // Jovi InCar does not emit NOTIFY_NAVIGATION_INFO when AMap is started on the phone screen

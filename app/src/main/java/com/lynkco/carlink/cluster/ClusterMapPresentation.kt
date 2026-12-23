@@ -588,14 +588,25 @@ class ClusterMapPresentation(
             themeOverlay.updateNavi(navi)
         }
         if (!::tvDistance.isInitialized) return
-        val hasRealNavi = navi.navigating &&
-            (navi.distance.isNotBlank() || navi.where.isNotBlank() || navi.operation.isNotBlank())
+        val hasRealNavi = navi.navigating && (
+            navi.distance.isNotBlank() ||
+                navi.where.isNotBlank() ||
+                navi.operation.isNotBlank() ||
+                navi.title1.isNotBlank() ||
+                navi.title2.isNotBlank()
+            )
 
         if (!hasRealNavi) {
             hudPill.visibility = View.GONE
-            tvDistance.text = "仪表导航就绪"
-            tvOperation.text = ""
-            tvRoad.text = "请在手机高德发起导航"
+            if (navi.navigating) {
+                tvDistance.text = "导航进行中"
+                tvOperation.text = ""
+                tvRoad.text = "正在同步实时指引…"
+            } else {
+                tvDistance.text = "仪表导航就绪"
+                tvOperation.text = ""
+                tvRoad.text = "请在手机高德发起导航"
+            }
             etaPill.visibility = View.GONE
             progressTrack.visibility = View.GONE
             ivTurnIcon.visibility = View.GONE
