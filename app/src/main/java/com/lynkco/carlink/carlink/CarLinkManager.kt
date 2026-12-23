@@ -79,14 +79,7 @@ class CarLinkManager(
             !prefs.protocolCompat10 &&
                 (sessionServer.lastPhoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) != 0
         },
-        useTcpRtpProvider = {
-            val mfg = bleServer.lastPhoneManufacturer
-            val mdl = bleServer.lastPhoneModel
-            mfg.equals("Xiaomi", ignoreCase = true) ||
-                mdl.contains("Redmi", ignoreCase = true) ||
-                mdl.contains("Xiaomi", ignoreCase = true) ||
-                mdl.contains("POCO", ignoreCase = true)
-        },
+        useTcpRtpProvider = { false },
         primaryFpsProvider = { prefs.fps },
         onLog = { appendLog(it) },
         onStreamState = { active ->
@@ -1420,7 +1413,7 @@ class CarLinkManager(
             centerH = height
         }
         applySinkSurfaces()
-        if (surface != null && surface.isValid && sessionActive && prefs.protocolCompat10) {
+        if (surface != null && surface.isValid && sessionActive && prefs.protocolCompat10 && state.phase == LinkPhase.CASTING) {
             sessionServer.sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
         }
     }
