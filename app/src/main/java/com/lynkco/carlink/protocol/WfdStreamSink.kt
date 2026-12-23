@@ -672,7 +672,14 @@ class WfdStreamSink(
     internal fun isWaitingForIdr(): Boolean = waitingForIdr
 
     internal fun processRtpPacket(buf: ByteArray, len: Int, pktCount: Long, mode: String) {
-        val rtp = parseRtpHeader(buf, len) ?: return
+        val rtp = parseRtpHeader(buf, len)
+        if (rtp == null) {
+            if (pktCount == 1L) {
+                val head = buf.take(minOf(16, len)).joinToString(" ") { "%02X".format(it) }
+                onLog("WFD Sink[ch=$channelId] RTP($mode) non-RTP pkt #1 (len=$len, head=[$head])")
+            }
+            return
+        }
         if (pktCount == 1L || pktCount % 300L == 0L) {
             onLog("WFD Sink[ch=$channelId] RTP($mode) rx #$pktCount (len=$len, pt=${rtp.payloadType}, seq=${rtp.sequenceNumber})")
         }

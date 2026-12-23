@@ -541,9 +541,7 @@ class IccoaSessionServer(
             // heartbeat as proof of connection (RES frames are consumed by its request manager),
             // so without this the phone UI stays "未连接" even though control/media are alive.
             startHeartbeatLoop(socket)
-            if (!protocolCompat10Provider()) {
-                sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
-            }
+            sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
             var firstHeartbeatLogged = false
             while (running.get() && !socket.isClosed) {
                 val rawFrame = IccoaFrame.readFromStream(input)

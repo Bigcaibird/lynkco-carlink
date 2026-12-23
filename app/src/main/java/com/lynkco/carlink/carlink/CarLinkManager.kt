@@ -97,6 +97,9 @@ class CarLinkManager(
                 if (phoneIp.isNotEmpty()) {
                     uibcClient.connect(phoneIp)
                 }
+                // Match UCarAdapter.startCast() -> sendGotoForeground(true) so phones that skip
+                // GetUCarConfigRequest (e.g. Xiaomi 17 Pro CarWith) wake their virtual display encoder
+                sessionServer.sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
                 updateState { copy(phase = LinkPhase.CASTING, statusDetail = "主屏 7236/15550 投屏中") }
             }
         },
@@ -1417,6 +1420,9 @@ class CarLinkManager(
             centerH = height
         }
         applySinkSurfaces()
+        if (surface != null && surface.isValid && sessionActive && prefs.protocolCompat10) {
+            sessionServer.sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
+        }
     }
 
     fun attachClusterSurface(surface: Surface?, width: Int, height: Int) {
