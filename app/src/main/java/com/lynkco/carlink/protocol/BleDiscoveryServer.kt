@@ -376,7 +376,11 @@ class BleDiscoveryServer(
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             onLog("BLE GATT state change: dev=${device.address} status=$status newState=$newState")
-            if (newState == android.bluetooth.BluetoothProfile.STATE_DISCONNECTED) {
+            if (newState == android.bluetooth.BluetoothProfile.STATE_CONNECTED && active && !pausedForSession) {
+                // Defer 60s BLE advertise refresh while a phone is actively handshaking/typing PIN
+                // so the controller does not rotate its BLE RPA address mid-pairing.
+                scheduleWatchdog()
+            } else if (newState == android.bluetooth.BluetoothProfile.STATE_DISCONNECTED) {
                 synchronized(writeCache) { writeCache.remove(device.address) }
                 cccdEnabled.remove(device.address)
             }
@@ -477,6 +481,9 @@ class BleDiscoveryServer(
             onLog("BLE ClientInfo JSON parse failed: ${t.javaClass.simpleName}: ${t.message}")
         }
         onLog("BLE ClientInfo complete (${data.size}B, mfg=$lastPhoneManufacturer, model=$lastPhoneModel, reconnectZero=$lastReconnectZeroPin, effectivePin=$effectiveAuthPin) from ${device.address}: ${text.take(512)}")
+        if (active && !pausedForSession) {
+            scheduleWatchdog()
+        }
         onPhoneBleConnected(device.address)
 
         // Push ServerConnectionInfo back to phone via GATT notification/indication

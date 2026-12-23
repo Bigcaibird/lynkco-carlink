@@ -23,6 +23,7 @@ class IccoaSessionServer(
     private val carConfigProvider: () -> IccoaProto.CarConfigSpec,
     private val pinProvider: () -> String,
     private val protocolCompat10Provider: () -> Boolean = { false },
+    private val hasPairedPhoneProvider: () -> Boolean = { true },
     private val authKeyPair: java.security.KeyPair = IccoaCrypto.generateEcKeyPair(),
     private val onLog: (String) -> Unit,
     private val onAuthenticated: (phoneIp: String) -> Unit,
@@ -62,6 +63,10 @@ class IccoaSessionServer(
 
     @Volatile
     var lastPhoneWorkModes: Int = 0
+        private set
+
+    @Volatile
+    var lastAuthProductName: String = ""
         private set
 
     @Volatile
@@ -286,16 +291,19 @@ class IccoaSessionServer(
                     IccoaProto.AuthMethod.AUTH_REQUEST -> {
                         val authReq = IccoaProto.decodeAuthRequest(frame.payload)
                         lastPhoneWorkModes = authReq.workModes
+                        lastAuthProductName = authReq.productName
                         onLog("AUTH request from $peerIp (${authReq.productName}, protoVer=${authReq.version}, phoneModes=0x${Integer.toHexString(authReq.workModes)}, Na=${authReq.randomNa.size}B, confirmed=${authReq.userConfirmed})")
 
                         val nb = IccoaCrypto.randomBytes(32)
                         val isQuickReconnect = authReq.authPk.isEmpty()
+                        val hasPairedPhone = hasPairedPhoneProvider()
+                        val authResultCode = selectAuthResultCode(isQuickReconnect, hasPairedPhone)
                         val pin = pinProvider()
                         val pinSource = if (pin == "000000") "reconnect-zero-PIN" else "current-PIN"
                         lastAuthPeerIp = peerIp
                         lastAuthPin = pin
-                        lastAuthResult = "request-received(quickReconnect=$isQuickReconnect)"
-                        onLog("AUTH pairing params: pin=$pin source=$pinSource quickReconnect=$isQuickReconnect authPkLen=${authReq.authPk.size} agreementPkLen=${authReq.agreementPk.size}")
+                        lastAuthResult = "request-received(quickReconnect=$isQuickReconnect,resultCode=$authResultCode)"
+                        onLog("AUTH pairing params: pin=$pin source=$pinSource quickReconnect=$isQuickReconnect hasPairedPhone=$hasPairedPhone resultCode=$authResultCode authPkLen=${authReq.authPk.size} agreementPkLen=${authReq.agreementPk.size}")
                         val myAuthPk = if (isQuickReconnect) ByteArray(0) else IccoaCrypto.encodeRawPublicKey(authKeyPair.public)
                         val myAgPk = IccoaCrypto.encodeRawPublicKey(sessionAgreementKeyPair.public)
                         val pinBytes = pin.toByteArray(Charsets.UTF_8)
@@ -339,7 +347,7 @@ class IccoaSessionServer(
                             agreementPk = myAgPk,
                             agreementPkSig = mySig,
                             randomNb = nb,
-                            resultCode = 0,
+                            resultCode = authResultCode,
                             workModes = authWorkModes,
                             dayOrNightMode = 2,
                             screenInfo = screenInfo,
@@ -753,6 +761,23 @@ class IccoaSessionServer(
 
     companion object {
         const val ICCOA_PROTOCOL_VERSION_CODE_1_5 = 1281
+        const val AUTH_RESULT_OK = 0
+        const val AUTH_RESULT_RESTART_NORMAL_PAIRING = 1
+
+        /**
+         * If a phone attempts key-based quick reconnect (`authPk` omitted) against a head unit
+         * that has never completed a pairing (e.g. fresh install / cleared app data), reply with
+         * `resultCode = 1` so the phone immediately purges its stale car key and restarts normal
+         * PIN pairing instead of failing ECDSA verification.
+         */
+        internal fun selectAuthResultCode(
+            isQuickReconnect: Boolean,
+            hasPairedPhone: Boolean,
+        ): Int = if (isQuickReconnect && !hasPairedPhone) {
+            AUTH_RESULT_RESTART_NORMAL_PAIRING
+        } else {
+            AUTH_RESULT_OK
+        }
 
         /**
          * ICCOA 1.5 SDK (`KeyNegotiator.getProtocolVersion()`) always replies with `1281` (1.5)

@@ -579,34 +579,23 @@ class WfdStreamSink(
                 sock.soTimeout = 45
                 onLog("WFD Sink[ch=$channelId] TCP-RTP peer accepted: ${sock.inetAddress.hostAddress}:${sock.port}")
                 try {
-                    val dis = java.io.DataInputStream(java.io.BufferedInputStream(sock.getInputStream(), 65536))
+                    val bis = java.io.BufferedInputStream(sock.getInputStream(), 65536)
+                    val lenHdr = ByteArray(2)
                     val buf = ByteArray(65535)
                     var pktCount = 0L
                     while (running.get() && !sock.isClosed) {
-                        val len = try {
-                            dis.readUnsignedShort()
-                        } catch (_: java.net.SocketTimeoutException) {
-                            checkAndFlushIdlePesFrame()
-                            continue
-                        }
-                        if (len <= 0 || len > buf.size) {
-                            onLog("WFD Sink[ch=$channelId] TCP-RTP invalid frame len=$len")
+                        val len = readTcpRtpFrame(
+                            input = bis,
+                            lenHdr = lenHdr,
+                            buf = buf,
+                            isRunning = { running.get() && !sock.isClosed },
+                            onIdleTimeout = { checkAndFlushIdlePesFrame() },
+                        )
+                        if (len == 0) break
+                        if (len < 0) {
+                            onLog("WFD Sink[ch=$channelId] TCP-RTP invalid frame header (${"%02X %02X".format(lenHdr[0], lenHdr[1])})")
                             break
                         }
-                        var read = 0
-                        while (read < len && running.get()) {
-                            try {
-                                val n = dis.read(buf, read, len - read)
-                                if (n < 0) {
-                                    read = -1
-                                    break
-                                }
-                                read += n
-                            } catch (_: java.net.SocketTimeoutException) {
-                                continue
-                            }
-                        }
-                        if (read != len) break
                         if (len <= 12) continue
                         pktCount++
                         processRtpPacket(buf, len, pktCount, "TCP")
@@ -1452,5 +1441,45 @@ class WfdStreamSink(
         private const val IDR_REPAIR_STALL_MS = 1200L
         private const val STATIC_FRAME_FLUSH_IDLE_MS = 180L
         private const val MAX_AUDIO_PES_BYTES = 256 * 1024
+
+        /**
+         * Timeout-safe RFC 4571 TCP-RTP frame reader (2-byte big-endian length prefix + payload).
+         * Preserves partial header/payload reads across `SocketTimeoutException` so the stream
+         * never loses framing synchronization.
+         *
+         * @return payload length (`> 0`), `0` on clean EOF/stop, or `-1` on invalid frame length.
+         */
+        internal fun readTcpRtpFrame(
+            input: java.io.InputStream,
+            lenHdr: ByteArray,
+            buf: ByteArray,
+            isRunning: () -> Boolean,
+            onIdleTimeout: () -> Unit,
+        ): Int {
+            var hdrRead = 0
+            while (hdrRead < 2 && isRunning()) {
+                try {
+                    val n = input.read(lenHdr, hdrRead, 2 - hdrRead)
+                    if (n < 0) return 0
+                    hdrRead += n
+                } catch (_: java.net.SocketTimeoutException) {
+                    if (hdrRead == 0) onIdleTimeout()
+                }
+            }
+            if (hdrRead != 2) return 0
+            val len = ((lenHdr[0].toInt() and 0xFF) shl 8) or (lenHdr[1].toInt() and 0xFF)
+            if (len <= 0 || len > buf.size) return -1
+            var read = 0
+            while (read < len && isRunning()) {
+                try {
+                    val n = input.read(buf, read, len - read)
+                    if (n < 0) return 0
+                    read += n
+                } catch (_: java.net.SocketTimeoutException) {
+                    continue
+                }
+            }
+            return if (read == len) len else 0
+        }
     }
 }

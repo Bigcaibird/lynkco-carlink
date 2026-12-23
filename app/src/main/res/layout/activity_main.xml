@@ -614,7 +614,7 @@
                     android:layout_height="wrap_content"
                     android:paddingStart="8dp"
                     android:paddingEnd="8dp"
-                    android:text="Lynk&amp;Co 820A · v0.0.4"
+                    android:text="Lynk&amp;Co 820A · v0.0.9"
                     android:textColor="@color/oem_text_hint"
                     android:textSize="11sp" />
             </LinearLayout>

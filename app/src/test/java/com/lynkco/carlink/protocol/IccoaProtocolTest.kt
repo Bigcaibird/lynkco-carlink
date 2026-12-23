@@ -415,4 +415,140 @@ class IccoaProtocolTest {
         assertEquals("", ended.distance)
         assertEquals("", ended.where)
     }
+
+    @Test
+    fun wifiSoftApMacSelectionNeverLeaksWlan0WhenDedicatedSoftApOrLocalOnlyHotspotActive() {
+        val swlanWithMac = listOf(
+            Wifi24gTransport.NetIfaceMac("wlan0", true, "aa:bb:cc:dd:ee:01"),
+            Wifi24gTransport.NetIfaceMac("swlan0", true, "aa:bb:cc:dd:ee:02"),
+        )
+        assertEquals(
+            "aa:bb:cc:dd:ee:02",
+            Wifi24gTransport.selectInterfaceMac(swlanWithMac, preferSoftAp = true, localOnlyHotspotBssid = null, localOnlyHotspotActive = true),
+        )
+
+        // Android 12+ hides swlan0 MAC -> MUST return null (wildcard 02:00:00:00:00:00), NOT wlan0 STA MAC
+        val swlanHidden = listOf(
+            Wifi24gTransport.NetIfaceMac("wlan0", true, "aa:bb:cc:dd:ee:01"),
+            Wifi24gTransport.NetIfaceMac("swlan0", true, null),
+        )
+        assertNull(
+            Wifi24gTransport.selectInterfaceMac(swlanHidden, preferSoftAp = true, localOnlyHotspotBssid = null, localOnlyHotspotActive = false),
+        )
+
+        // Active LocalOnlyHotspot without exposed BSSID -> MUST return null rather than leaking wlan0
+        val onlyWlan = listOf(
+            Wifi24gTransport.NetIfaceMac("wlan0", true, "aa:bb:cc:dd:ee:01"),
+        )
+        assertNull(
+            Wifi24gTransport.selectInterfaceMac(onlyWlan, preferSoftAp = true, localOnlyHotspotBssid = null, localOnlyHotspotActive = true),
+        )
+
+        // Explicit SoftApConfiguration BSSID wins immediately
+        assertEquals(
+            "12:34:56:78:9a:bc",
+            Wifi24gTransport.selectInterfaceMac(onlyWlan, preferSoftAp = true, localOnlyHotspotBssid = "12:34:56:78:9A:BC", localOnlyHotspotActive = true),
+        )
+
+        // Single-interface head unit (e.g. 820A running system SoftAP on wlan0) keeps wlan0 MAC
+        assertEquals(
+            "aa:bb:cc:dd:ee:01",
+            Wifi24gTransport.selectInterfaceMac(onlyWlan, preferSoftAp = true, localOnlyHotspotBssid = null, localOnlyHotspotActive = false),
+        )
+    }
+
+    @Test
+    fun xiaomiTcpRtpSelectionAndRtspResponse() {
+        assertTrue(com.lynkco.carlink.carlink.CarLinkManager.shouldUseTcpRtp("Xiaomi", "M2012K11AC"))
+        assertTrue(com.lynkco.carlink.carlink.CarLinkManager.shouldUseTcpRtp("", "Redmi K40"))
+        assertTrue(com.lynkco.carlink.carlink.CarLinkManager.shouldUseTcpRtp("", "", "POCO F5"))
+        assertFalse(com.lynkco.carlink.carlink.CarLinkManager.shouldUseTcpRtp("vivo", "V2324A", "vivo X100"))
+        assertFalse(com.lynkco.carlink.carlink.CarLinkManager.shouldUseTcpRtp("OPPO", "CPH2551", "Find X7"))
+
+        val tcpSink = WfdStreamSink(
+            channelId = 1,
+            rtspPort = 7236,
+            rtpPort = 15550,
+            useTcpRtpProvider = { true },
+            onLog = {},
+            onStreamState = {},
+        )
+        val resp = tcpSink.buildRtspResponse(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0",
+            "3",
+            "wfd_client_rtp_ports\r\n",
+        )
+        assertTrue(resp.contains("wfd_client_rtp_ports: RTP/AVP/TCP;unicast 15550 0 mode=play"))
+    }
+
+    @Test
+    fun tcpRtpFrameReaderSurvivesTimeoutBetweenLengthHeaderBytes() {
+        val payload = byteArrayOf(0x80.toByte(), 0x21, 0x00, 0x01, 0x47, 0x10, 0x11, 0x10, 0x01, 0x02, 0x03, 0x04, 0x05)
+        // 2-byte big-endian length (13 = 0x00 0x0D) + payload, with SocketTimeoutException injected
+        // before byte 0, between byte 0 and byte 1, and mid-payload.
+        val wire = byteArrayOf(0x00, payload.size.toByte()) + payload
+        var step = 0
+        var pos = 0
+        var idleTimeouts = 0
+        val flakyStream = object : java.io.InputStream() {
+            override fun read(): Int = throw UnsupportedOperationException()
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                step++
+                return when (step) {
+                    1 -> throw java.net.SocketTimeoutException("idle before header")
+                    2 -> { // deliver only byte 0 of length header
+                        b[off] = wire[pos++]
+                        1
+                    }
+                    3 -> throw java.net.SocketTimeoutException("split inside 2-byte header")
+                    4 -> { // deliver byte 1 of length header
+                        b[off] = wire[pos++]
+                        1
+                    }
+                    5 -> { // deliver first 5 bytes of payload
+                        val take = minOf(5, len)
+                        System.arraycopy(wire, pos, b, off, take)
+                        pos += take
+                        take
+                    }
+                    6 -> throw java.net.SocketTimeoutException("mid-payload pause")
+                    else -> {
+                        if (pos >= wire.size) return -1
+                        val take = minOf(wire.size - pos, len)
+                        System.arraycopy(wire, pos, b, off, take)
+                        pos += take
+                        take
+                    }
+                }
+            }
+        }
+        val lenHdr = ByteArray(2)
+        val buf = ByteArray(256)
+        val n = WfdStreamSink.readTcpRtpFrame(
+            input = flakyStream,
+            lenHdr = lenHdr,
+            buf = buf,
+            isRunning = { true },
+            onIdleTimeout = { idleTimeouts++ },
+        )
+        assertEquals(payload.size, n)
+        assertEquals(1, idleTimeouts) // only idle timeout before byte 0 triggers flush
+        assertArrayEquals(payload, buf.copyOfRange(0, n))
+    }
+
+    @Test
+    fun authQuickReconnectOnUnpairedHeadUnitRequestsNormalPairingRestart() {
+        assertEquals(
+            IccoaSessionServer.AUTH_RESULT_RESTART_NORMAL_PAIRING,
+            IccoaSessionServer.selectAuthResultCode(isQuickReconnect = true, hasPairedPhone = false),
+        )
+        assertEquals(
+            IccoaSessionServer.AUTH_RESULT_OK,
+            IccoaSessionServer.selectAuthResultCode(isQuickReconnect = true, hasPairedPhone = true),
+        )
+        assertEquals(
+            IccoaSessionServer.AUTH_RESULT_OK,
+            IccoaSessionServer.selectAuthResultCode(isQuickReconnect = false, hasPairedPhone = false),
+        )
+    }
 }

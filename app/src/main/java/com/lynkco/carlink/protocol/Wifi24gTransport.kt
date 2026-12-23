@@ -52,6 +52,8 @@ class Wifi24gTransport(
     private val mainHandler = android.os.Handler(Looper.getMainLooper())
     private var p2pManager: WifiP2pManager? = null
     private var p2pChannel: WifiP2pManager.Channel? = null
+    @Volatile
+    private var localOnlyHotspotBssid: String? = null
     private var localOnlyHotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var localOnlyHotspotCallback: WifiManager.LocalOnlyHotspotCallback? = null
     @Volatile
@@ -505,23 +507,56 @@ class Wifi24gTransport(
                 override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
                     localOnlyHotspotStarting = false
                     localOnlyHotspotReservation = reservation
-                    val cfg = reservation.wifiConfiguration
-                    @Suppress("DEPRECATION")
-                    val cfgSsid = cfg?.SSID?.trim()?.removeSurrounding("\"")
-                    @Suppress("DEPRECATION")
-                    val cfgPsk = cfg?.preSharedKey?.trim()?.removeSurrounding("\"")
+                    var cfgSsid: String? = null
+                    var cfgPsk: String? = null
+                    var cfgBssid: String? = null
+                    var cfgChannel = 0
+                    var cfgBand = 0
+                    if (android.os.Build.VERSION.SDK_INT >= 30) {
+                        try {
+                            val softApCfg = reservation.javaClass.getMethod("getSoftApConfiguration").invoke(reservation)
+                            if (softApCfg != null) {
+                                cfgSsid = softApCfg.javaClass.getMethod("getSsid").invoke(softApCfg) as? String
+                                cfgPsk = softApCfg.javaClass.getMethod("getPassphrase").invoke(softApCfg) as? String
+                                cfgBssid = softApCfg.javaClass.getMethod("getBssid").invoke(softApCfg)?.toString()
+                                cfgChannel = (softApCfg.javaClass.getMethod("getChannel").invoke(softApCfg) as? Int) ?: 0
+                                cfgBand = (softApCfg.javaClass.getMethod("getBand").invoke(softApCfg) as? Int) ?: 0
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    if (cfgSsid.isNullOrEmpty() || cfgPsk.isNullOrEmpty()) {
+                        @Suppress("DEPRECATION")
+                        val cfg = reservation.wifiConfiguration
+                        @Suppress("DEPRECATION")
+                        if (cfgSsid.isNullOrEmpty()) cfgSsid = cfg?.SSID
+                        @Suppress("DEPRECATION")
+                        if (cfgPsk.isNullOrEmpty()) cfgPsk = cfg?.preSharedKey
+                    }
+                    cfgSsid = cfgSsid?.trim()?.removeSurrounding("\"")
+                    cfgPsk = cfgPsk?.trim()?.removeSurrounding("\"")
                     if (!cfgSsid.isNullOrEmpty()) ssid = cfgSsid
                     if (!cfgPsk.isNullOrEmpty()) passphrase = cfgPsk
-                    channel = if (preferredChannel in 1..14) preferredChannel else 6
+                    localOnlyHotspotBssid = cfgBssid
+                        ?.trim()
+                        ?.lowercase()
+                        ?.takeIf { it.isNotEmpty() && it != "00:00:00:00:00:00" && it != "02:00:00:00:00:00" }
+                    channel = when {
+                        cfgChannel > 0 -> cfgChannel
+                        cfgBand == 2 -> 149
+                        preferredChannel in 1..14 -> preferredChannel
+                        else -> 6
+                    }
                     connectType = 2
                     transportReady = true
-                    onLog("LocalOnlyHotspot started: SSID=$ssid psk=${passphrase.take(2)}*** ch=$channel freq=${channelToFreq(channel)}")
+                    onLog("LocalOnlyHotspot started: SSID=$ssid psk=${passphrase.take(2)}*** bssid=${localOnlyHotspotBssid ?: "wildcard"} ch=$channel freq=${channelToFreq(channel)}")
                 }
 
                 override fun onStopped() {
                     onLog("LocalOnlyHotspot stopped")
                     localOnlyHotspotStarting = false
                     localOnlyHotspotReservation = null
+                    localOnlyHotspotBssid = null
                     transportReady = false
                 }
 
@@ -552,6 +587,7 @@ class Wifi24gTransport(
         } catch (_: Throwable) {
         }
         localOnlyHotspotReservation = null
+        localOnlyHotspotBssid = null
         localOnlyHotspotCallback = null
         localOnlyHotspotStarting = false
         transportReady = false
@@ -682,34 +718,30 @@ class Wifi24gTransport(
 
     private fun getWifiMacAddress(preferSoftAp: Boolean = true): String? {
         return try {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
-            var softApMac: String? = null
-            var wlanMac: String? = null
-            var p2pMac: String? = null
-            while (ifaces.hasMoreElements()) {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            val entries = ArrayList<NetIfaceMac>()
+            while (ifaces != null && ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
-                val hw = iface.hardwareAddress
-                if (hw == null || hw.size != 6) continue
-                val formatted = hw.joinToString(":") { "%02x".format(it) }
-                when {
-                    iface.name.equals("ap0", ignoreCase = true) || iface.name.equals("softap0", ignoreCase = true) -> {
-                        if (softApMac == null) softApMac = formatted
-                    }
-                    iface.name.equals("wlan0", ignoreCase = true) -> {
-                        if (wlanMac == null) wlanMac = formatted
-                    }
-                    iface.name.startsWith("p2p", ignoreCase = true) -> {
-                        if (p2pMac == null) p2pMac = formatted
-                    }
+                val hw = try { iface.hardwareAddress } catch (_: Throwable) { null }
+                val mac = if (hw != null && hw.size == 6) {
+                    hw.joinToString(":") { "%02x".format(it) }
+                } else {
+                    null
                 }
+                entries += NetIfaceMac(
+                    name = iface.name.orEmpty(),
+                    isUp = try { iface.isUp } catch (_: Throwable) { false },
+                    mac = mac,
+                )
             }
-            if (preferSoftAp) {
-                softApMac ?: wlanMac ?: p2pMac
-            } else {
-                p2pMac ?: wlanMac ?: softApMac
-            }
+            selectInterfaceMac(
+                ifaces = entries,
+                preferSoftAp = preferSoftAp,
+                localOnlyHotspotBssid = localOnlyHotspotBssid,
+                localOnlyHotspotActive = localOnlyHotspotReservation != null,
+            )
         } catch (_: Throwable) {
-            null
+            if (preferSoftAp) localOnlyHotspotBssid else null
         }
     }
 
@@ -757,6 +789,12 @@ class Wifi24gTransport(
         return (1..8).map { chars[random.nextInt(chars.length)] }.joinToString("")
     }
 
+    internal data class NetIfaceMac(
+        val name: String,
+        val isUp: Boolean,
+        val mac: String?,
+    )
+
     companion object {
         const val WIRE_TYPE_P2P = 1001
         const val WIRE_TYPE_SOFTAP = 1002
@@ -767,5 +805,61 @@ class Wifi24gTransport(
 
         fun sanitizeMac(mac: String): String =
             mac.replace(Regex("(?i)ffffff(?=[0-9a-f]{2})"), "")
+
+        internal fun isDedicatedSoftApInterface(name: String): Boolean =
+            name.equals("ap0", ignoreCase = true) ||
+                name.equals("softap0", ignoreCase = true) ||
+                name.startsWith("swlan", ignoreCase = true) ||
+                name.equals("wlan1", ignoreCase = true) ||
+                name.equals("wlan2", ignoreCase = true) ||
+                name.startsWith("ap_br_", ignoreCase = true)
+
+        internal fun selectInterfaceMac(
+            ifaces: List<NetIfaceMac>,
+            preferSoftAp: Boolean,
+            localOnlyHotspotBssid: String?,
+            localOnlyHotspotActive: Boolean,
+        ): String? {
+            if (preferSoftAp) {
+                val bssid = localOnlyHotspotBssid?.trim()?.lowercase()
+                if (!bssid.isNullOrEmpty() && bssid != "00:00:00:00:00:00" && bssid != "02:00:00:00:00:00") {
+                    return bssid
+                }
+            }
+            var softApMac: String? = null
+            var hasDedicatedSoftApIface = false
+            var wlanMac: String? = null
+            var p2pMac: String? = null
+            for (iface in ifaces) {
+                val isDedicatedSoftAp = isDedicatedSoftApInterface(iface.name)
+                if (isDedicatedSoftAp && iface.isUp) {
+                    hasDedicatedSoftApIface = true
+                }
+                val formatted = iface.mac?.trim()?.lowercase() ?: continue
+                if (formatted.isEmpty() || formatted == "00:00:00:00:00:00" || formatted == "02:00:00:00:00:00") {
+                    continue
+                }
+                when {
+                    isDedicatedSoftAp -> if (softApMac == null) softApMac = formatted
+                    iface.name.equals("wlan0", ignoreCase = true) -> if (wlanMac == null) wlanMac = formatted
+                    iface.name.startsWith("p2p", ignoreCase = true) -> if (p2pMac == null) p2pMac = formatted
+                }
+            }
+            return if (preferSoftAp) {
+                if (softApMac != null) {
+                    softApMac
+                } else if (hasDedicatedSoftApIface || localOnlyHotspotActive) {
+                    // Dedicated SoftAP interface (e.g. swlan0) or LocalOnlyHotspot is active,
+                    // but its real BSSID is hidden by Android privacy rules. Return null so BLE
+                    // reports wildcard 02:00:00:00:00:00 instead of leaking wlan0's STA MAC,
+                    // which causes Xiaomi CarWith to drop the SoftAP group and time out after 10s.
+                    null
+                } else {
+                    wlanMac ?: p2pMac
+                }
+            } else {
+                p2pMac ?: wlanMac ?: softApMac
+            }
+        }
     }
 }

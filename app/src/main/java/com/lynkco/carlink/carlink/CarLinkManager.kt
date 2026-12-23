@@ -79,7 +79,13 @@ class CarLinkManager(
             !prefs.protocolCompat10 &&
                 (sessionServer.lastPhoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) != 0
         },
-        useTcpRtpProvider = { false },
+        useTcpRtpProvider = {
+            shouldUseTcpRtp(
+                manufacturer = bleServer.lastPhoneManufacturer,
+                model = bleServer.lastPhoneModel,
+                productName = sessionServer.lastAuthProductName,
+            )
+        },
         primaryFpsProvider = { prefs.fps },
         onLog = { appendLog(it) },
         onStreamState = { active ->
@@ -210,6 +216,7 @@ class CarLinkManager(
             }
         },
         protocolCompat10Provider = { prefs.protocolCompat10 },
+        hasPairedPhoneProvider = { loadLastPairedPin() != null },
         authKeyPair = loadOrCreateAuthKeyPair(),
         audioManager = context.getSystemService(android.media.AudioManager::class.java),
         onLog = { appendLog(it) },
@@ -1789,5 +1796,21 @@ class CarLinkManager(
     companion object {
         private const val TAG = "LynkcoCarLink20"
         private const val MAX_LOG_LINES = 2000
+
+        /**
+         * Xiaomi CarWith's native `libmicastcore.so` (`RTPSender::queueTSPackets`) asserts
+         * `mRTPMode != TRANSPORT_UDP` and aborts with SIGABRT if UDP-RTP is negotiated.
+         * Use RFC 4571 TCP-RTP for Xiaomi/Redmi/POCO phones while keeping UDP-RTP for vivo/OPPO.
+         */
+        internal fun shouldUseTcpRtp(
+            manufacturer: String,
+            model: String,
+            productName: String = "",
+        ): Boolean {
+            val combined = "$manufacturer $model $productName"
+            return combined.contains("Xiaomi", ignoreCase = true) ||
+                combined.contains("Redmi", ignoreCase = true) ||
+                combined.contains("POCO", ignoreCase = true)
+        }
     }
 }
