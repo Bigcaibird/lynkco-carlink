@@ -614,7 +614,7 @@
                     android:layout_height="wrap_content"
                     android:paddingStart="8dp"
                     android:paddingEnd="8dp"
-                    android:text="Lynk&amp;Co 820A · v0.0.3"
+                    android:text="Lynk&amp;Co 820A · v0.0.4"
                     android:textColor="@color/oem_text_hint"
                     android:textSize="11sp" />
             </LinearLayout>
@@ -898,7 +898,7 @@
                                 android:layout_height="wrap_content"
                                 android:paddingTop="6dp"
                                 android:paddingBottom="6dp"
-                                android:text="旧版手机 1.0 兼容广播（默认关闭，走 ICCOA 2.0 双流）"
+                                android:text="小米 / OPPO 兼容模式（1.5 广播，默认关闭走 vivo 2.0 双流）"
                                 android:textColor="@color/oem_text_main"
                                 android:textSize="@dimen/ui_body_text" />
                         </LinearLayout>

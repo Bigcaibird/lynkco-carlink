@@ -250,7 +250,9 @@ class BleDiscoveryServer(
             )
             val serverConnChar = BluetoothGattCharacteristic(
                 SERVER_CONN_INFO_CHAR_UUID,
-                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                BluetoothGattCharacteristic.PROPERTY_READ or
+                    BluetoothGattCharacteristic.PROPERTY_NOTIFY or
+                    BluetoothGattCharacteristic.PROPERTY_INDICATE,
                 BluetoothGattCharacteristic.PERMISSION_READ,
             )
             serverConnChar.addDescriptor(
@@ -313,31 +315,33 @@ class BleDiscoveryServer(
             .setConnectable(true)
             .build()
 
-        // Exact ICCOA 16-byte 00000001 Service Data layout (verified from BleAdvertisementBuilder.java):
-        // version(2B: 2.0 or 1.0) + serial(1B) + carId(6B real BT MAC) + modelId(4B) + vendorData(2B) + rssiThreshold(1B)
-        val compat10 = protocolCompat10Provider()
-        val verMajor: Byte = if (compat10) 0x01 else 0x02
+        // Exact ICCOA 16-byte 00000001 Service Data layout:
+        // - Default (compat=false): ver=2.0 [0x02,0x00] (vivo ICCOA 2.0/3.0 dual-stream, untouched)
+        // - Xiaomi/OPPO compat (compat=true): ver=1.5 [0x01,0x05] (ICCOA 1.5 with SoftAP support)
+        val compat15 = protocolCompat10Provider()
+        val verMajor: Byte = if (compat15) 0x01 else 0x02
+        val verMinor: Byte = if (compat15) 0x05 else 0x00
         val macBytes = readRealBtMacBytes()
         val servicePayload = byteArrayOf(
-            verMajor, 0x00,                     // 2.0 (default, unlocks dual-stream 2048) or 1.0 (legacy compat)
+            verMajor, verMinor,                 // 2.0 (vivo dual-stream default) or 1.5 (Xiaomi/OPPO compat)
             serialByte.toByte(),                // serial number (1B)
             macBytes[0], macBytes[1], macBytes[2], macBytes[3], macBytes[4], macBytes[5], // carId (6B)
             0x00, 0x01, 0x00, 0x01,             // modelId: vendor_id 0001 + product_id 0001 (4B)
             0x00, 0x00,                         // vendorData (2B)
             (-75).toByte(),                     // rssiThreshold (1B)
         )
-        onLog("BLE Advertise ver=${if (compat10) "1.0" else "2.0"} carId=${macBytes.joinToString(":") { "%02X".format(it) }}")
+        onLog("BLE Advertise ver=${if (compat15) "1.5" else "2.0"} carId=${macBytes.joinToString(":") { "%02X".format(it) }}")
         val data = AdvertiseData.Builder()
             .addServiceUuid(ParcelUuid(ADV_SERVICE_UUID))
             .addServiceData(ParcelUuid(ADV_CAR_INFO_1_UUID), servicePayload)
             .build()
 
-        // Exact ICCOA 16-byte 00000002 ScanResponse: UTF-8 car name padded/truncated to 16 bytes
+        // 00000002 ScanResponse: 16B for vivo 2.0 (untouched), 17B (16B + 0x00) for ICCOA 1.5 compat
         val nameRaw = carNameProvider().toByteArray(Charsets.UTF_8)
-        val carName16 = ByteArray(16)
-        System.arraycopy(nameRaw, 0, carName16, 0, minOf(nameRaw.size, 16))
+        val scanNameBytes = ByteArray(if (compat15) 17 else 16)
+        System.arraycopy(nameRaw, 0, scanNameBytes, 0, minOf(nameRaw.size, 16))
         val scanResponse = AdvertiseData.Builder()
-            .addServiceData(ParcelUuid(ADV_CAR_INFO_2_UUID), carName16)
+            .addServiceData(ParcelUuid(ADV_CAR_INFO_2_UUID), scanNameBytes)
             .build()
         try {
             adv.startAdvertising(settings, data, scanResponse, advertiseCallback)
