@@ -305,4 +305,71 @@ class IccoaProtocolTest {
         sink.extractMpegTsVideo(buildTsPacket(0x1011, 5, true, pPes), 0, 188)
         assertTrue("Between-frame TS CC loss must gate on next IDR to prevent P-frame mosaic", sink.isWaitingForIdr())
     }
+
+    @Test
+    fun authWorkModeNegotiationPreservesVivo20AndSelectsSingleModeForCompat10() {
+        val vivoModes = IccoaProto.WorkModes.LYNKCO_DUAL_STREAM_DEFAULT
+        val compatCarModes = IccoaProto.WorkModes.NORMAL_CAST or
+            IccoaProto.WorkModes.APP_FULLSCREEN_CAST or
+            IccoaProto.WorkModes.APP_WINDOW_CAST
+
+        // Vivo 2.0 default (protocolCompat10 = false) MUST keep full 0xB0D bitmask untouched
+        assertEquals(
+            vivoModes,
+            IccoaSessionServer.selectAuthWorkMode(
+                phoneWorkModes = 0xB0D,
+                carWorkModes = vivoModes,
+                protocolCompat10 = false,
+            ),
+        )
+
+        // Xiaomi 17 Pro (phoneModes = 0x5 = NORMAL_CAST | APP_FULLSCREEN_CAST) in compat mode
+        // MUST receive a single valid selected mode (NORMAL_CAST = 1), NOT bitmask 0xd
+        assertEquals(
+            IccoaProto.WorkModes.NORMAL_CAST,
+            IccoaSessionServer.selectAuthWorkMode(
+                phoneWorkModes = 0x5,
+                carWorkModes = compatCarModes,
+                protocolCompat10 = true,
+            ),
+        )
+
+        // Phone advertising only APP_FULLSCREEN_CAST (0x4) in compat mode selects 0x4
+        assertEquals(
+            IccoaProto.WorkModes.APP_FULLSCREEN_CAST,
+            IccoaSessionServer.selectAuthWorkMode(
+                phoneWorkModes = 0x4,
+                carWorkModes = compatCarModes,
+                protocolCompat10 = true,
+            ),
+        )
+
+        // Protocol version: compat mode pins 1281 (ICCOA 1.5) even when phone sends 1793 (1.7),
+        // while Vivo 2.0 default preserves phone version echo
+        assertEquals(1281, IccoaSessionServer.selectAuthProtocolVersion(1793, protocolCompat10 = true))
+        assertEquals(1793, IccoaSessionServer.selectAuthProtocolVersion(1793, protocolCompat10 = false))
+
+        // Wire-level GetUCarConfigResponse check for compat10 fields (14, 17, 18, 24)
+        val compatCfg = IccoaProto.CarConfigSpec(
+            carBrMac = byteArrayOf(0x28, 0x0F, 0xEB.toByte(), 0x02, 0x01, 0x81.toByte()),
+            screenWidth = 1920,
+            screenHeight = 1080,
+            dpi = 240,
+            videoWidth = 1920,
+            videoHeight = 1080,
+            fps = 60,
+            supportP2p = false,
+            supportSoftAp = true,
+            defaultChannel = 149,
+            sdkVersion = "v1.5.3-202312071948-d8ad20b",
+            workModes = IccoaProto.WorkModes.NORMAL_CAST,
+            supportLowLatencyDecodingMode = false,
+            realDpi = 240,
+        )
+        val fields = ProtoWire.readFields(IccoaProto.encodeGetUCarConfigResponse(compatCfg)).associateBy { it.number }
+        assertEquals(null, fields[14]) // proto3 false omitted
+        assertEquals("v1.5.3-202312071948-d8ad20b", fields[17]!!.bytes.toString(Charsets.UTF_8))
+        assertEquals(1L, fields[18]!!.varint)
+        assertEquals(240L, fields[24]!!.varint)
+    }
 }

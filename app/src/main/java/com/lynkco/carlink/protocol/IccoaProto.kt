@@ -108,6 +108,8 @@ object IccoaProto {
         val defaultChannel: Int,
         val sdkVersion: String = "2.0.0-lynkco-820a",
         val workModes: Int = WorkModes.LYNKCO_DUAL_STREAM_DEFAULT,
+        val supportLowLatencyDecodingMode: Boolean = true,
+        val realDpi: Int = dpi,
     )
 
     fun encodeGetUCarConfigResponse(cfg: CarConfigSpec): ByteArray {
@@ -123,12 +125,13 @@ object IccoaProto {
             writeBool(9, cfg.supportSoftAp)
             writeInt32(11, cfg.defaultChannel)
             writeBool(13, true) // isSupportMic
-            writeBool(14, true) // isSupportLowLatencyDecodingMode
+            writeBool(14, cfg.supportLowLatencyDecodingMode)
             writeString(17, cfg.sdkVersion)
             writeInt32Force(18, cfg.workModes)
             writeBool(19, true) // isSupportPOINav
             writeBool(21, true) // isSupportHomeKey
             writeBool(22, true) // isSupportBackKey
+            writeInt32(24, cfg.realDpi)
         }.toByteArray()
     }
 

@@ -213,6 +213,7 @@ class CarLinkManager(
                 bleServer.currentPin
             }
         },
+        protocolCompat10Provider = { prefs.protocolCompat10 },
         authKeyPair = loadOrCreateAuthKeyPair(),
         audioManager = context.getSystemService(android.media.AudioManager::class.java),
         onLog = { appendLog(it) },
@@ -1709,13 +1710,14 @@ class CarLinkManager(
             supportP2p = prefs.wirelessMode != WirelessMode.SOFTAP_ONLY,
             supportSoftAp = prefs.wirelessMode != WirelessMode.P2P_ONLY,
             defaultChannel = prefs.wifi24gChannel,
+            sdkVersion = if (prefs.protocolCompat10) "v1.5.3-202312071948-d8ad20b" else "2.0.0-lynkco-820a",
             workModes = if (prefs.protocolCompat10) {
-                IccoaProto.WorkModes.NORMAL_CAST or
-                    IccoaProto.WorkModes.APP_FULLSCREEN_CAST or
-                    IccoaProto.WorkModes.APP_WINDOW_CAST
+                IccoaProto.WorkModes.NORMAL_CAST
             } else {
                 IccoaProto.WorkModes.LYNKCO_DUAL_STREAM_DEFAULT
             },
+            supportLowLatencyDecodingMode = !prefs.protocolCompat10,
+            realDpi = prefs.dpi,
         )
     }
 

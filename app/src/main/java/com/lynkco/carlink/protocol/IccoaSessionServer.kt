@@ -9,6 +9,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure Kotlin ICCOA 2.0 / 3.0 Server handling:
@@ -21,6 +22,7 @@ class IccoaSessionServer(
     private val carCertBytesProvider: () -> ByteArray,
     private val carConfigProvider: () -> IccoaProto.CarConfigSpec,
     private val pinProvider: () -> String,
+    private val protocolCompat10Provider: () -> Boolean = { false },
     private val authKeyPair: java.security.KeyPair = IccoaCrypto.generateEcKeyPair(),
     private val onLog: (String) -> Unit,
     private val onAuthenticated: (phoneIp: String) -> Unit,
@@ -34,6 +36,7 @@ class IccoaSessionServer(
     audioManager: AudioManager? = null,
 ) {
     private val running = AtomicBoolean(false)
+    private val sessionGen = AtomicLong(0L)
     private val sendExec = Executors.newSingleThreadExecutor()
 
     private val audioPlayer = IccoaAudioPlayer(audioManager, onLog)
@@ -44,6 +47,12 @@ class IccoaSessionServer(
 
     @Volatile
     private var activeControlSocket: Socket? = null
+
+    @Volatile
+    private var activeSensorSocket: Socket? = null
+
+    @Volatile
+    private var activeSensorSessionGen: Long = 0L
 
     @Volatile
     private var controlOut: DataOutputStream? = null
@@ -87,7 +96,10 @@ class IccoaSessionServer(
         try { authServer?.close() } catch (_: Throwable) {}
         try { controlServer?.close() } catch (_: Throwable) {}
         try { activeControlSocket?.close() } catch (_: Throwable) {}
+        try { activeSensorSocket?.close() } catch (_: Throwable) {}
         activeControlSocket = null
+        activeSensorSocket = null
+        activeSensorSessionGen = 0L
         audioPlayer.disconnect()
         controlOut = null
         sessionKey = null
@@ -152,9 +164,12 @@ class IccoaSessionServer(
     }
 
     fun sendNotifyCarToForeground(castChannelId: Int = IccoaProto.Ports.RTSP_PRIMARY) {
+        val compat10 = protocolCompat10Provider()
         val payload = ProtoWire.Writer().apply {
             writeVarintField(1, System.currentTimeMillis())
-            writeInt32Force(2, castChannelId)
+            if (!compat10) {
+                writeInt32Force(2, castChannelId)
+            }
         }.toByteArray()
         val frame = IccoaFrame.createCarPb3(
             category = CmdCategory.CONTROL,
@@ -162,7 +177,7 @@ class IccoaSessionServer(
             messageType = MessageType.SEND,
             payload = payload,
         )
-        sendControlFrame(frame, "NotifyCarToForeground(ch=$castChannelId)")
+        sendControlFrame(frame, "NotifyCarToForeground(ch=$castChannelId, compat10=$compat10)")
     }
 
     fun sendGetAppList() {
@@ -307,7 +322,16 @@ class IccoaSessionServer(
 
                         val cfg = carConfigProvider()
                         val screenInfo = "${cfg.screenWidth}_${cfg.screenHeight}_${cfg.dpi}_${cfg.videoWidth}_${cfg.videoHeight}"
-                        val negotiatedVer = if (authReq.version > 0) authReq.version else 1281
+                        val compat10 = protocolCompat10Provider()
+                        val negotiatedVer = selectAuthProtocolVersion(
+                            phoneVersion = authReq.version,
+                            protocolCompat10 = compat10,
+                        )
+                        val authWorkModes = selectAuthWorkMode(
+                            phoneWorkModes = authReq.workModes,
+                            carWorkModes = cfg.workModes,
+                            protocolCompat10 = compat10,
+                        )
                         val respPayload = IccoaProto.encodeAuthResponse(
                             version = negotiatedVer,
                             authPk = myAuthPk,
@@ -316,7 +340,7 @@ class IccoaSessionServer(
                             agreementPkSig = mySig,
                             randomNb = nb,
                             resultCode = 0,
-                            workModes = cfg.workModes,
+                            workModes = authWorkModes,
                             dayOrNightMode = 2,
                             screenInfo = screenInfo,
                         )
@@ -329,7 +353,7 @@ class IccoaSessionServer(
                         )
                         output.write(respFrame.encode())
                         output.flush()
-                        onLog("AUTH response sent (quickReconnect=$isQuickReconnect, ver=$negotiatedVer, workModes=0x${Integer.toHexString(cfg.workModes)})")
+                        onLog("AUTH response sent (quickReconnect=$isQuickReconnect, ver=$negotiatedVer, workModes=0x${Integer.toHexString(authWorkModes)}, cfgModes=0x${Integer.toHexString(cfg.workModes)})")
                     }
                     IccoaProto.AuthMethod.GET_ATTRIBUTES_REQUEST -> {
                         val reqJson = IccoaProto.decodeGetAttributesRequest(frame.payload)
@@ -363,9 +387,11 @@ class IccoaSessionServer(
                         sessionKey = key
                         lastAuthResult = "confirm-verified(ip=$decryptedIp)"
                         onLog("AUTH confirm verified! cipher=${cipher.size}B decrypted='$decryptedIp' -> PIN & ECDH VERIFIED")
+                        val myGen = sessionGen.incrementAndGet()
                         onAuthenticated(peerIp)
+                        connectControlAsClient(peerIp, myGen)
+                        connectSensorAsClient(peerIp, myGen)
                         connectCertAsClient(peerIp)
-                        connectControlAsClient(peerIp)
                         audioPlayer.connect(peerIp) { sessionKey }
                         break
                     }
@@ -380,6 +406,58 @@ class IccoaSessionServer(
         } finally {
             try { socket.close() } catch (_: Throwable) {}
         }
+    }
+
+    private fun connectSensorAsClient(phoneIp: String, myGen: Long) {
+        Thread({
+            for (attempt in 1..6) {
+                if (!running.get() || sessionGen.get() != myGen) return@Thread
+                var sock: Socket? = null
+                try {
+                    sock = Socket()
+                    sock.connect(InetSocketAddress(phoneIp, IccoaProto.Ports.SENSOR), 2000)
+                    if (!running.get() || sessionGen.get() != myGen) {
+                        try { sock.close() } catch (_: Throwable) {}
+                        return@Thread
+                    }
+                    sock.keepAlive = true
+                    sock.tcpNoDelay = true
+                    val prev = activeSensorSocket
+                    activeSensorSocket = sock
+                    activeSensorSessionGen = myGen
+                    if (prev != null && prev !== sock) {
+                        try { prev.close() } catch (_: Throwable) {}
+                    }
+                    onLog("SENSOR channel connected -> $phoneIp:${IccoaProto.Ports.SENSOR} (try #$attempt)")
+                    try {
+                        val input = sock.getInputStream()
+                        val buf = ByteArray(1024)
+                        while (running.get() && !sock.isClosed && activeSensorSocket === sock && sessionGen.get() == myGen) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                        }
+                    } catch (t: Throwable) {
+                        if (running.get() && activeSensorSocket === sock) {
+                            onLog("SENSOR channel closed: ${t.message}")
+                        }
+                    } finally {
+                        try { sock.close() } catch (_: Throwable) {}
+                        if (activeSensorSocket === sock) {
+                            activeSensorSocket = null
+                            activeSensorSessionGen = 0L
+                        }
+                    }
+                    return@Thread
+                } catch (t: Throwable) {
+                    try { sock?.close() } catch (_: Throwable) {}
+                    if (attempt == 6) {
+                        onLog("SENSOR client connect skipped: ${t.javaClass.simpleName}: ${t.message}")
+                    } else {
+                        try { Thread.sleep(300) } catch (_: InterruptedException) { return@Thread }
+                    }
+                }
+            }
+        }, "IccoaSensorClient").start()
     }
 
     private fun connectCertAsClient(phoneIp: String) {
@@ -416,17 +494,24 @@ class IccoaSessionServer(
         }, "IccoaCertClient").start()
     }
 
-    private fun connectControlAsClient(phoneIp: String) {
+    private fun connectControlAsClient(phoneIp: String, myGen: Long) {
         Thread({
             for (attempt in 1..8) {
+                if (!running.get() || sessionGen.get() != myGen) return@Thread
+                var sock: Socket? = null
                 try {
                     onLog("Connecting CONTROL client -> $phoneIp:${IccoaProto.Ports.CONTROL} (try #$attempt)")
-                    val sock = Socket()
+                    sock = Socket()
                     sock.connect(InetSocketAddress(phoneIp, IccoaProto.Ports.CONTROL), 2500)
+                    if (!running.get() || sessionGen.get() != myGen) {
+                        try { sock.close() } catch (_: Throwable) {}
+                        return@Thread
+                    }
                     sock.tcpNoDelay = true
-                    handleControlSocket(sock)
+                    handleControlSocket(sock, myGen)
                     return@Thread
                 } catch (t: Throwable) {
+                    try { sock?.close() } catch (_: Throwable) {}
                     if (attempt == 8) {
                         onLog("CONTROL client connect err: ${t.javaClass.simpleName}: ${t.message}")
                     } else {
@@ -437,7 +522,7 @@ class IccoaSessionServer(
         }, "IccoaCtrlClient").start()
     }
 
-    private fun handleControlSocket(socket: Socket) {
+    private fun handleControlSocket(socket: Socket, myGen: Long = sessionGen.get()) {
         val peerIp = socket.inetAddress.hostAddress ?: "unknown"
         lastControlPeerIp = peerIp
         val prev = activeControlSocket
@@ -456,7 +541,10 @@ class IccoaSessionServer(
             // heartbeat as proof of connection (RES frames are consumed by its request manager),
             // so without this the phone UI stays "未连接" even though control/media are alive.
             startHeartbeatLoop(socket)
-            sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
+            if (!protocolCompat10Provider()) {
+                sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
+            }
+            var firstHeartbeatLogged = false
             while (running.get() && !socket.isClosed) {
                 val rawFrame = IccoaFrame.readFromStream(input)
                 val key = sessionKey
@@ -472,6 +560,9 @@ class IccoaSessionServer(
                 }
                 if (rawFrame.methodIndex != IccoaProto.ControlMethod.HEARTBEAT) {
                     onLog("CONTROL RX cat=${rawFrame.category} type=${rawFrame.messageType} method=${rawFrame.methodIndex} seq=${rawFrame.seqId} rawLen=${rawFrame.payload.size} plainLen=${plainPayload.size}")
+                } else if (!firstHeartbeatLogged) {
+                    firstHeartbeatLogged = true
+                    onLog("CONTROL RX first HEARTBEAT from $peerIp (seq=${rawFrame.seqId})")
                 }
                 dispatchControlFrame(rawFrame.copy(payload = plainPayload))
             }
@@ -483,6 +574,11 @@ class IccoaSessionServer(
                 activeControlSocket = null
                 controlOut = null
                 sessionKey = null
+                if (activeSensorSessionGen == myGen) {
+                    try { activeSensorSocket?.close() } catch (_: Throwable) {}
+                    activeSensorSocket = null
+                    activeSensorSessionGen = 0L
+                }
                 audioPlayer.disconnect()
                 onLog("CONTROL channel released for peer $peerIp")
             }
@@ -516,7 +612,7 @@ class IccoaSessionServer(
         appendLine("running=${running.get()} lastPhoneWorkModes=0x${Integer.toHexString(lastPhoneWorkModes)}")
         appendLine("lastAuthPeer=$lastAuthPeerIp lastAuthPin=$lastAuthPin lastAuthResult=$lastAuthResult")
         appendLine("sessionKeyPresent=${sessionKey != null} lastCertServedTo=$lastCertServedTo")
-        appendLine("activeControlPeer=$lastControlPeerIp controlOutPresent=${controlOut != null} activeControlSocket=${activeControlSocket != null}")
+        appendLine("activeControlPeer=$lastControlPeerIp controlOutPresent=${controlOut != null} activeControlSocket=${activeControlSocket != null} sensorConnected=${activeSensorSocket != null}")
         appendLine("servers: cert=${certServer != null} auth=${authServer != null} control=${controlServer != null}")
     }
 
@@ -651,6 +747,44 @@ class IccoaSessionServer(
                 if (logLabel != null) onLog("TX -> $logLabel (seq=${wireFrame.seqId}, len=${bytes.size}B)")
             } catch (t: Throwable) {
                 onLog("TX failed: ${t.message}")
+            }
+        }
+    }
+
+    companion object {
+        const val ICCOA_PROTOCOL_VERSION_CODE_1_5 = 1281
+
+        /**
+         * ICCOA 1.5 SDK (`KeyNegotiator.getProtocolVersion()`) always replies with `1281` (1.5)
+         * even when newer phones (e.g. Xiaomi 17 Pro CarWith) advertise `1793` (1.7), preventing
+         * the phone from entering unsupported 1.7-only flows. Vivo 2.0 default echoes the phone version.
+         */
+        internal fun selectAuthProtocolVersion(
+            phoneVersion: Int,
+            protocolCompat10: Boolean,
+        ): Int {
+            if (protocolCompat10) return ICCOA_PROTOCOL_VERSION_CODE_1_5
+            return if (phoneVersion > 0) phoneVersion else ICCOA_PROTOCOL_VERSION_CODE_1_5
+        }
+
+        /**
+         * ICCOA 1.x (Xiaomi CarWith / OPPO Car+) requires `AuthResponse.workModes` to be a
+         * single negotiated WorkMode value (`UCarCommon.WorkMode.isValidSelect`, e.g. `1 = NORMAL_CAST`),
+         * whereas Vivo ICCOA 2.0 expects the full capability bitmask (`0xB0D`).
+         */
+        internal fun selectAuthWorkMode(
+            phoneWorkModes: Int,
+            carWorkModes: Int,
+            protocolCompat10: Boolean,
+        ): Int {
+            if (!protocolCompat10) return carWorkModes
+            val phoneBits = if (phoneWorkModes != 0) phoneWorkModes else IccoaProto.WorkModes.NORMAL_CAST
+            val overlap = phoneBits and carWorkModes
+            return when {
+                (overlap and IccoaProto.WorkModes.NORMAL_CAST) != 0 -> IccoaProto.WorkModes.NORMAL_CAST
+                (overlap and IccoaProto.WorkModes.APP_FULLSCREEN_CAST) != 0 -> IccoaProto.WorkModes.APP_FULLSCREEN_CAST
+                (overlap and IccoaProto.WorkModes.APP_WINDOW_CAST) != 0 -> IccoaProto.WorkModes.APP_WINDOW_CAST
+                else -> IccoaProto.WorkModes.NORMAL_CAST
             }
         }
     }
