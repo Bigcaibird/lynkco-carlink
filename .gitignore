@@ -1,0 +1,22 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local config & signing keys
+local.properties
+*.jks
+*.keystore
+
+# Release APKs & diagnostic logs (publish APKs via GitHub Releases)
+*.apk
+log/
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

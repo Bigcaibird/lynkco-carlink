@@ -1,0 +1,308 @@
+package com.lynkco.carlink.protocol
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class IccoaProtocolTest {
+
+    @Test
+    fun frameHeaderRoundTripAndCrc16() {
+        val payload = "iccoa-2.0-dual-stream".toByteArray(Charsets.UTF_8)
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.START_NEW_CAST_CHANNEL_REQUEST,
+            messageType = MessageType.REQ,
+            payload = payload,
+            seqId = 42,
+        )
+        val encoded = frame.encode()
+        assertEquals(IccoaFrame.HEADER_SIZE + payload.size, encoded.size)
+
+        val decoded = IccoaFrame.decode(encoded)
+        assertEquals(42, decoded.seqId)
+        assertEquals(SourceDevice.CAR, decoded.source)
+        assertEquals(DataFormat.PB3, decoded.format)
+        assertEquals(MessageType.REQ, decoded.messageType)
+        assertEquals(CmdCategory.CONTROL, decoded.category)
+        assertEquals(55, decoded.methodIndex)
+        assertArrayEquals(payload, decoded.payload)
+    }
+
+    @Test
+    fun cryptoEcdhEcdsaHkdfAesGcm() {
+        val carAuth = IccoaCrypto.generateEcKeyPair()
+        val carAg = IccoaCrypto.generateEcKeyPair()
+        val phoneAg = IccoaCrypto.generateEcKeyPair()
+
+        val carAgRaw = IccoaCrypto.encodeRawPublicKey(carAg.public)
+        val phoneAgRaw = IccoaCrypto.encodeRawPublicKey(phoneAg.public)
+        assertEquals(64, carAgRaw.size)
+        assertEquals(64, phoneAgRaw.size)
+
+        val sig = IccoaCrypto.signEcdsa(carAuth.private, carAgRaw)
+        assertTrue(IccoaCrypto.verifyEcdsa(carAuth.public, carAgRaw, sig))
+
+        val secretCar = IccoaCrypto.ecdhSharedSecret(carAg.private, IccoaCrypto.decodeRawPublicKey(phoneAgRaw))
+        val secretPhone = IccoaCrypto.ecdhSharedSecret(phoneAg.private, IccoaCrypto.decodeRawPublicKey(carAgRaw))
+        assertArrayEquals(secretCar, secretPhone)
+
+        val nonce = IccoaCrypto.randomBytes(32)
+        val keyCar = IccoaCrypto.deriveSessionKey(secretCar, nonce)
+        val keyPhone = IccoaCrypto.deriveSessionKey(secretPhone, nonce)
+        assertEquals(16, keyCar.size)
+        assertArrayEquals(keyCar, keyPhone)
+
+        val plaintext = "192.168.43.100".toByteArray(Charsets.UTF_8)
+        val ct = IccoaCrypto.encryptAesGcm(keyCar, plaintext)
+        val pt = IccoaCrypto.decryptAesGcm(keyPhone, ct)
+        assertArrayEquals(plaintext, pt)
+
+        // Empty plaintext (0B -> 16B GCM tag, 36B UCar wire payload) must round-trip cleanly
+        val emptyUCar = IccoaCrypto.encryptUCarPayload(keyCar, ByteArray(0))
+        assertEquals(36, emptyUCar.size)
+        assertArrayEquals(ByteArray(0), IccoaCrypto.decryptUCarPayload(keyPhone, emptyUCar))
+    }
+
+    @Test
+    fun proto20DualStreamCodecs() {
+        val req = IccoaProto.encodeStartNewCastChannelRequest(IccoaProto.Ports.RTSP_SECONDARY_CLUSTER)
+        assertEquals(7246, IccoaProto.decodeStartNewCastChannelResponse(req))
+
+        val invoke = IccoaProto.encodeInvokeApp(
+            appId = 7,
+            packageName = "com.autonavi.minimap",
+            displayWidth = 1920,
+            displayHeight = 720,
+            castChannelId = 2,
+        )
+        val fields = ProtoWire.readFields(invoke)
+        assertEquals(2L, fields.first { it.number == 6 }.varint)
+        assertEquals("com.autonavi.minimap", fields.first { it.number == 2 }.bytes.toString(Charsets.UTF_8))
+
+        val cfgBytes = IccoaProto.encodeGetUCarConfigResponse(
+            IccoaProto.CarConfigSpec(
+                carBrMac = byteArrayOf(1, 2, 3, 4, 5, 6),
+                screenWidth = 1920,
+                screenHeight = 1080,
+                dpi = 240,
+                videoWidth = 1920,
+                videoHeight = 1080,
+                fps = 60,
+                supportP2p = true,
+                supportSoftAp = true,
+                defaultChannel = 6,
+            ),
+        )
+        val workModes = ProtoWire.readFields(cfgBytes).first { it.number == 18 }.varint.toInt()
+        assertTrue((workModes and IccoaProto.WorkModes.NORMAL_CAST) != 0)
+    }
+
+    @Test
+    fun protoWireRejectsMalformedNegativeOrOversizedLength() {
+        // Field 1, WIRE_LEN (tag = 0x0A), length = -1 encoded as 10-byte varint -> must not throw
+        val badNeg = byteArrayOf(
+            0x0A,
+            0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+            0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x01,
+        )
+        assertTrue(ProtoWire.readFields(badNeg).isEmpty())
+
+        // Field 1, WIRE_LEN, length = 100 when only 2 bytes remain -> must stop cleanly
+        val truncated = byteArrayOf(0x0A, 100, 0x41, 0x42)
+        assertTrue(ProtoWire.readFields(truncated).isEmpty())
+    }
+
+    @Test
+    fun wfdRtspClusterSinkResponder() {
+        val sink = WfdStreamSink(
+            channelId = 2,
+            rtspPort = 7246,
+            rtpPort = 15560,
+            onLog = {},
+            onStreamState = {},
+        )
+        val resp = sink.buildRtspResponse(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0",
+            "3",
+            "wfd_video_formats\r\nwfd_client_rtp_ports\r\n",
+        )
+        assertTrue(resp.contains("RTSP/1.0 200 OK"))
+        assertTrue(resp.contains("wfd_client_rtp_ports: RTP/AVP/UDP;unicast 15560 0 mode=play"))
+    }
+
+    @Test
+    fun wfdRtpHeaderParsingHandlesExtensionAndPadding() {
+        val sink = WfdStreamSink(channelId = 1, rtspPort = 7236, rtpPort = 15550, onLog = {}, onStreamState = {})
+        // V=2, P=1, X=1, CC=0 => 0xB0; M=1, PT=33 => 0xA1; seq=0x1234
+        // 12B fixed header + 4B ext header + 4B ext data (1 word) + 4B payload + 2B padding = 26B
+        val pkt = ByteArray(26)
+        pkt[0] = 0xB0.toByte()
+        pkt[1] = 0xA1.toByte()
+        pkt[2] = 0x12
+        pkt[3] = 0x34
+        // Extension header: profile=0xABCD, length=1 (1x32-bit word = 4 bytes)
+        pkt[12] = 0xAB.toByte()
+        pkt[13] = 0xCD.toByte()
+        pkt[14] = 0x00
+        pkt[15] = 0x01
+        // Payload at offset 20..23
+        pkt[20] = 0x47
+        // Padding length at last byte = 2
+        pkt[25] = 0x02
+
+        val info = sink.parseRtpHeader(pkt, pkt.size)
+        assertNotNull(info)
+        assertEquals(33, info!!.payloadType)
+        assertTrue(info.marker)
+        assertEquals(0x1234, info.sequenceNumber)
+        assertEquals(20, info.payloadOffset)
+        assertEquals(4, info.payloadLength)
+
+        // Invalid RTP version (V=1) should return null
+        val badVer = pkt.copyOf()
+        badVer[0] = 0x40
+        assertNull(sink.parseRtpHeader(badVer, badVer.size))
+    }
+
+    @Test
+    fun wfdStrictIdrGatingNeverFeedsUnreferencedPFrames() {
+        val sink = WfdStreamSink(channelId = 1, rtspPort = 7236, rtpPort = 15550, onLog = {}, onStreamState = {})
+        val pFrame = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x41, 0x9A.toByte(), 0x11, 0x22)
+        val spsPpsIdr = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, // SPS (type 7)
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte(), // PPS (type 8)
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte(), 0x00, // IDR (type 5)
+        )
+
+        // Even after 40 P-frames, sink must NOT release waitingForIdr without a genuine IDR
+        repeat(40) {
+            assertFalse("P-frame #$it must be dropped while waitingForIdr", sink.dispatchReadyVideoFrame(pFrame))
+        }
+        // Genuine IDR unlocks playback
+        assertTrue(sink.dispatchReadyVideoFrame(spsPpsIdr))
+        // Subsequent P-frames are accepted
+        assertTrue(sink.dispatchReadyVideoFrame(pFrame))
+    }
+
+    @Test
+    fun wfdTsDiscontinuityDiscardsBrokenFrameAndWaitsForIdr() {
+        val logs = ArrayList<String>()
+        val sink = WfdStreamSink(
+            channelId = 1,
+            rtspPort = 7236,
+            rtpPort = 15550,
+            onLog = { logs += it },
+            onStreamState = {},
+        )
+
+        fun buildTsPacket(pid: Int, cc: Int, pusi: Boolean, payload: ByteArray): ByteArray {
+            val ts = ByteArray(188) { 0xFF.toByte() }
+            ts[0] = 0x47
+            ts[1] = (((if (pusi) 0x40 else 0x00) or ((pid ushr 8) and 0x1F))).toByte()
+            ts[2] = (pid and 0xFF).toByte()
+            ts[3] = (0x10 or (cc and 0x0F)).toByte() // payload only (afc=1)
+            val copyLen = minOf(payload.size, 184)
+            System.arraycopy(payload, 0, ts, 4, copyLen)
+            return ts
+        }
+
+        // PES header (9 bytes, pesHeaderDataLen=0) + SPS/PPS/IDR
+        val idrPes = byteArrayOf(
+            0x00, 0x00, 0x01, 0xE0.toByte(), 0x00, 0x00, 0x80.toByte(), 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte(),
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte(), 0x00,
+        )
+        val pPes = byteArrayOf(
+            0x00, 0x00, 0x01, 0xE0.toByte(), 0x00, 0x00, 0x80.toByte(), 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x9A.toByte(), 0x11, 0x22,
+        )
+
+        // Feed IDR (cc=0), then P-frame (cc=1) to flush IDR
+        sink.extractMpegTsVideo(buildTsPacket(0x1011, 0, true, idrPes), 0, 188)
+        sink.extractMpegTsVideo(buildTsPacket(0x1011, 1, true, pPes), 0, 188)
+        // Simulate packet loss: jump cc=1 -> cc=4 (non-PUSI tail)
+        sink.extractMpegTsVideo(buildTsPacket(0x1011, 4, false, byteArrayOf(0x11, 0x22, 0x33)), 0, 188)
+
+        assertTrue(logs.any { it.contains("Stream discontinuity") })
+        // After discontinuity, a P-frame must be rejected until a fresh IDR arrives
+        val rawP = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x41, 0x9A.toByte(), 0x11, 0x22)
+        assertFalse(sink.dispatchReadyVideoFrame(rawP))
+    }
+
+    @Test
+    fun wifiTransportWireConnectTypeAndSanitizeMac() {
+        assertEquals(Wifi24gTransport.WIRE_TYPE_P2P, Wifi24gTransport.resolveWireConnectType(1))
+        assertEquals(Wifi24gTransport.WIRE_TYPE_SOFTAP, Wifi24gTransport.resolveWireConnectType(2))
+        assertEquals(1002, Wifi24gTransport.resolveWireConnectType(2))
+        assertEquals("28:0f:eb:47:3c:5a", Wifi24gTransport.sanitizeMac("28:0f:ffffffeb:47:3c:5a"))
+    }
+
+    @Test
+    fun uibcMapTouchToSourceHandlesAllRotations() {
+        // rot=0: identity
+        assertEquals(270 to 238, UibcInputClient.mapTouchToSource(0.25f, 0.5f, 1080, 476, 0))
+        // rot=3 (+90° CW portrait mirror 1080x476): upright top-left (0,0) -> (0, 475); top-right (1,0) -> (0, 0)
+        assertEquals(0 to 475, UibcInputClient.mapTouchToSource(0f, 0f, 1080, 476, 3))
+        assertEquals(0 to 0, UibcInputClient.mapTouchToSource(1f, 0f, 1080, 476, 3))
+        assertEquals(1079 to 475, UibcInputClient.mapTouchToSource(0f, 1f, 1080, 476, 3))
+        // rot=1 (-90° CCW): upright top-left (0,0) -> (1079, 0)
+        assertEquals(1079 to 0, UibcInputClient.mapTouchToSource(0f, 0f, 1080, 476, 1))
+        // rot=2 (180°): upright top-left (0,0) -> (1079, 475)
+        assertEquals(1079 to 475, UibcInputClient.mapTouchToSource(0f, 0f, 1080, 476, 2))
+    }
+
+    @Test
+    fun wfdClusterLowBandwidthAndBetweenFrameCcLossGatesOnIdr() {
+        val sink = WfdStreamSink(
+            channelId = 2,
+            rtspPort = 7246,
+            rtpPort = 15560,
+            displayDpi = 160,
+            lowBandwidthClusterProvider = { true },
+            onLog = {},
+            onStreamState = {},
+        )
+        val resp = sink.buildRtspResponse(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0",
+            "3",
+            "wfd_video_formats\r\nwfd_car_display_mode\r\n",
+        )
+        assertTrue(resp.contains("display=1280:480;dpi=160;fps=60"))
+
+        fun buildTsPacket(pid: Int, cc: Int, pusi: Boolean, payload: ByteArray): ByteArray {
+            val ts = ByteArray(188) { 0xFF.toByte() }
+            ts[0] = 0x47
+            ts[1] = (((if (pusi) 0x40 else 0x00) or ((pid ushr 8) and 0x1F))).toByte()
+            ts[2] = (pid and 0xFF).toByte()
+            ts[3] = (0x10 or (cc and 0x0F)).toByte()
+            System.arraycopy(payload, 0, ts, 4, minOf(payload.size, 184))
+            return ts
+        }
+
+        val idrPes = byteArrayOf(
+            0x00, 0x00, 0x01, 0xE0.toByte(), 0x00, 0x00, 0x80.toByte(), 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte(),
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte(), 0x00,
+        )
+        val pPes = byteArrayOf(
+            0x00, 0x00, 0x01, 0xE0.toByte(), 0x00, 0x00, 0x80.toByte(), 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x9A.toByte(), 0x11, 0x22,
+        )
+        // Acquire IDR cleanly
+        sink.extractMpegTsVideo(buildTsPacket(0x1011, 0, true, idrPes), 0, 188)
+        sink.extractMpegTsVideo(buildTsPacket(0x1011, 1, true, pPes), 0, 188)
+        assertFalse(sink.isWaitingForIdr())
+
+        // Flush P-frame cleanly (pesFrameBuf becomes empty), then jump CC 1 -> 5 (entire P-frame dropped)
+        sink.checkAndFlushIdlePesFrameForTest(System.currentTimeMillis() + 500L)
+        sink.extractMpegTsVideo(buildTsPacket(0x1011, 5, true, pPes), 0, 188)
+        assertTrue("Between-frame TS CC loss must gate on next IDR to prevent P-frame mosaic", sink.isWaitingForIdr())
+    }
+}
