@@ -615,7 +615,7 @@
                     android:layout_height="wrap_content"
                     android:paddingStart="8dp"
                     android:paddingEnd="8dp"
-                    android:text="Lynk&amp;Co 820A · v0.1.0"
+                    android:text="Lynk&amp;Co 820A · v0.1.1"
                     android:textColor="@color/oem_text_hint"
                     android:textSize="11sp" />
             </LinearLayout>
@@ -1006,54 +1006,17 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="12dp"
-                                android:text="仪表投屏主题风格（实时生效，严格避让原车 A–H 区）"
+                                android:text="仪表主题风格（方案 2 TBT 与方案 3 地图模式全通用 · 严格避让原车 A–H 区）"
                                 android:textColor="@color/oem_text_sub"
                                 android:textSize="12sp"
                                 android:textStyle="bold" />
 
-                            <RadioGroup
-                                android:id="@+id/rgClusterTheme"
+                            <LinearLayout
+                                android:id="@+id/clusterThemeGrid"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="6dp"
-                                android:orientation="horizontal">
-
-                                <RadioButton
-                                    android:id="@+id/rbThemeFighter"
-                                    android:layout_width="0dp"
-                                    android:layout_height="wrap_content"
-                                    android:layout_weight="1"
-                                    android:text="战斗机 HUD"
-                                    android:textColor="@color/oem_text_main"
-                                    android:textSize="12sp" />
-
-                                <RadioButton
-                                    android:id="@+id/rbThemeZen"
-                                    android:layout_width="0dp"
-                                    android:layout_height="wrap_content"
-                                    android:layout_weight="1"
-                                    android:text="极简全景"
-                                    android:textColor="@color/oem_text_main"
-                                    android:textSize="12sp" />
-
-                                <RadioButton
-                                    android:id="@+id/rbThemeCyber"
-                                    android:layout_width="0dp"
-                                    android:layout_height="wrap_content"
-                                    android:layout_weight="1"
-                                    android:text="赛博机甲"
-                                    android:textColor="@color/oem_text_main"
-                                    android:textSize="12sp" />
-
-                                <RadioButton
-                                    android:id="@+id/rbThemeGtDial"
-                                    android:layout_width="0dp"
-                                    android:layout_height="wrap_content"
-                                    android:layout_weight="1"
-                                    android:text="超跑圆表"
-                                    android:textColor="@color/oem_text_main"
-                                    android:textSize="12sp" />
-                            </RadioGroup>
+                                android:layout_marginTop="8dp"
+                                android:orientation="vertical" />
                         </LinearLayout>
 
                         <LinearLayout

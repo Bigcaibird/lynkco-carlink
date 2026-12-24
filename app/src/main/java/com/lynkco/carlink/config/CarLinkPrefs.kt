@@ -16,11 +16,16 @@ enum class ClusterMapMode(val label: String) {
     }
 }
 
-enum class ClusterTheme(val label: String) {
-    NORDIC_ZEN("极简全景"),
-    FIGHTER_HUD("战斗机 HUD"),
-    CYBER_MECHA("赛博霓虹机甲"),
-    GT_TWIN_DIAL("超跑双翼圆表");
+enum class ClusterTheme(val label: String, val accentColor: Int) {
+    FIGHTER_HUD("战斗机 HUD", 0xFF4ADE80.toInt()),
+    NORDIC_ZEN("北欧极简", 0xFF38BDF8.toInt()),
+    CYBER_MECHA("赛博霓虹", 0xFF00F0FF.toInt()),
+    GT_TWIN_DIAL("经典 GT 双表", 0xFFDAB45C.toInt()),
+    WTCR_RACING("领克赛道 WTCR", 0xFFFF661A.toInt()),
+    SYNTHWAVE_VINYL("复古合成波", 0xFFF43FB4.toInt()),
+    EVA_MECHA("机甲战术舱", 0xFFF59E0B.toInt()),
+    ORIENTAL_INK("青绿夜山水", 0xFF2DD4BF.toInt()),
+    LIQUID_NEBULA("流体星云玻璃", 0xFFA855F7.toInt());
 
     companion object {
         fun fromName(name: String?): ClusterTheme =
@@ -173,6 +178,7 @@ class CarLinkPrefs(context: Context) {
         appendLine("dpi=$dpi")
         appendLine("clusterEnabled=$clusterEnabled")
         appendLine("clusterMapMode=$clusterMapMode")
+        appendLine("clusterTheme=$clusterTheme")
         appendLine("autoRouteMapToCluster=$autoRouteMapToCluster")
         appendLine("sendAmapFirstFrameCompat=$sendAmapFirstFrameCompat")
         appendLine("vivoDesktopMode=$vivoDesktopMode")

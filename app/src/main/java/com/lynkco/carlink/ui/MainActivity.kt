@@ -5,13 +5,17 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -84,7 +88,8 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
     // Settings Tab 1: Cluster
     private lateinit var tvClusterDisplay: TextView
     private lateinit var rgClusterMode: RadioGroup
-    private lateinit var rgClusterTheme: RadioGroup
+    private lateinit var clusterThemeGrid: LinearLayout
+    private val themeChipViews = linkedMapOf<ClusterTheme, LinearLayout>()
     private lateinit var swAutoMapCluster: Switch
     private lateinit var swAmapCompat: Switch
     private lateinit var sbClusterZoom: SeekBar
@@ -213,8 +218,29 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
     }
 
     private fun handleSpecialIntent(launchIntent: Intent?) {
-        if (launchIntent?.action == "com.lynkco.carlink.ACTION_RESET_DIM") {
-            app.clusterController.resetDimLock()
+        when (launchIntent?.action) {
+            "com.lynkco.carlink.ACTION_RESET_DIM" -> app.clusterController.resetDimLock()
+            "com.lynkco.carlink.DEBUG_CLUSTER_PREVIEW" -> if (com.lynkco.carlink.BuildConfig.DEBUG) {
+                val themeName = launchIntent.getStringExtra("theme")
+                if (!themeName.isNullOrBlank()) {
+                    val t = ClusterTheme.fromName(themeName)
+                    app.clusterController.setTheme(t)
+                    refreshClusterThemeSelection(t)
+                }
+                val modeName = launchIntent.getStringExtra("mode")
+                if (!modeName.isNullOrBlank()) {
+                    app.clusterController.setMode(ClusterMapMode.fromName(modeName))
+                }
+                if (launchIntent.getBooleanExtra("demo_navi", false)) {
+                    app.carLinkManager.injectDemoNavigationForTest()
+                }
+                if (!app.clusterController.isProjectionActive()) {
+                    app.clusterController.enableClusterProjection("DEBUG 仪表预览")
+                }
+                if (launchIntent.getBooleanExtra("simulate_video_live", false)) {
+                    app.clusterController.onClusterVideoRendering(1920, 720)
+                }
+            }
         }
     }
 
@@ -382,7 +408,8 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
 
         tvClusterDisplay = findViewById(R.id.tvClusterDisplay)
         rgClusterMode = findViewById(R.id.rgClusterMode)
-        rgClusterTheme = findViewById(R.id.rgClusterTheme)
+        clusterThemeGrid = findViewById(R.id.clusterThemeGrid)
+        buildClusterThemeGrid()
         swAutoMapCluster = findViewById(R.id.swAutoMapCluster)
         swAmapCompat = findViewById(R.id.swAmapCompat)
         sbClusterZoom = findViewById(R.id.sbClusterZoom)
@@ -432,12 +459,7 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
             ClusterMapMode.NAVI_CARD -> findViewById<RadioButton>(R.id.rbClusterCard).isChecked = true
         }
 
-        when (p.clusterTheme) {
-            ClusterTheme.FIGHTER_HUD -> findViewById<RadioButton>(R.id.rbThemeFighter).isChecked = true
-            ClusterTheme.NORDIC_ZEN -> findViewById<RadioButton>(R.id.rbThemeZen).isChecked = true
-            ClusterTheme.CYBER_MECHA -> findViewById<RadioButton>(R.id.rbThemeCyber).isChecked = true
-            ClusterTheme.GT_TWIN_DIAL -> findViewById<RadioButton>(R.id.rbThemeGtDial).isChecked = true
-        }
+        refreshClusterThemeSelection(p.clusterTheme)
 
         when (p.vivoDesktopMode) {
             VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD -> findViewById<RadioButton>(R.id.rbVivoLauncherCard).isChecked = true
@@ -576,16 +598,6 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
             app.clusterController.setMode(mode)
         }
 
-        rgClusterTheme.setOnCheckedChangeListener { _, checkedId ->
-            val theme = when (checkedId) {
-                R.id.rbThemeZen -> ClusterTheme.NORDIC_ZEN
-                R.id.rbThemeCyber -> ClusterTheme.CYBER_MECHA
-                R.id.rbThemeGtDial -> ClusterTheme.GT_TWIN_DIAL
-                else -> ClusterTheme.FIGHTER_HUD
-            }
-            app.clusterController.setTheme(theme)
-        }
-
         rgVivoDesktopMode.setOnCheckedChangeListener { _, checkedId ->
             val mode = if (checkedId == R.id.rbVivoFusionMap) {
                 VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
@@ -704,6 +716,92 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
         }
         if (missing.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1001)
+        }
+    }
+
+    private fun buildClusterThemeGrid() {
+        clusterThemeGrid.removeAllViews()
+        themeChipViews.clear()
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density + 0.5f).toInt()
+
+        val themes = ClusterTheme.values()
+        val cols = 3
+        val rows = (themes.size + cols - 1) / cols
+        for (r in 0 until rows) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            for (c in 0 until cols) {
+                val idx = r * cols + c
+                if (idx >= themes.size) {
+                    row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                    continue
+                }
+                val theme = themes[idx]
+                val chip = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(9), dp(10), dp(9))
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        app.clusterController.setTheme(theme)
+                        refreshClusterThemeSelection(theme)
+                    }
+                }
+                val dot = View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(theme.accentColor)
+                    }
+                }
+                val tv = TextView(this).apply {
+                    text = theme.label
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.oem_text_main))
+                    textSize = 12f
+                    maxLines = 1
+                }
+                chip.addView(dot, LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(8) })
+                chip.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                themeChipViews[theme] = chip
+
+                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (c > 0) marginStart = dp(8)
+                }
+                row.addView(chip, lp)
+            }
+            val rowLp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                if (r > 0) topMargin = dp(8)
+            }
+            clusterThemeGrid.addView(row, rowLp)
+        }
+    }
+
+    private fun refreshClusterThemeSelection(selected: ClusterTheme) {
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density + 0.5f).toInt()
+        val normalStroke = Color.argb(65, 148, 163, 184)
+        val normalBg = Color.argb(26, 148, 163, 184)
+        for ((theme, chip) in themeChipViews) {
+            val active = theme == selected
+            val accent = theme.accentColor
+            chip.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                if (active) {
+                    setColor(Color.argb(48, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                    setStroke(dp(2), accent)
+                } else {
+                    setColor(normalBg)
+                    setStroke(dp(1), normalStroke)
+                }
+            }
+            val tv = chip.getChildAt(1) as? TextView
+            tv?.setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
     }
 
