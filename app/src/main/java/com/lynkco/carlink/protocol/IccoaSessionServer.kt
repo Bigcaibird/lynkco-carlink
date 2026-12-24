@@ -39,6 +39,7 @@ class IccoaSessionServer(
     private val onAudioStateChanged: (audioType: Int, state: Int) -> Unit = { _, _ -> },
     private val onAppStateChanged: (appId: Int, pkg: String, state: Int, castChannelId: Int, rotation: Int) -> Unit = { _, _, _, _, _ -> },
     private val onDisconnected: (String) -> Unit,
+    private val onPortConflict: ((port: Int, name: String) -> Unit)? = null,
     audioManager: AudioManager? = null,
 ) {
     private val running = AtomicBoolean(false)
@@ -364,6 +365,11 @@ class IccoaSessionServer(
                 val sock = server.accept()
                 onLog("ICCOA $name accepted connection from ${sock.inetAddress.hostAddress}:${sock.port}")
                 Thread({ handler(sock) }, "Iccoa$name-Client").start()
+            }
+        } catch (e: java.net.BindException) {
+            if (running.get()) {
+                onLog("ICCOA $name port $port ALREADY IN USE (likely UCarHu or another ICCOA head-unit app running in background): ${e.message}")
+                onPortConflict?.invoke(port, name)
             }
         } catch (t: Throwable) {
             if (running.get()) onLog("ICCOA $name accept error: ${t.javaClass.simpleName}: ${t.message}")

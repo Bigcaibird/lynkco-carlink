@@ -66,8 +66,17 @@ class CarLinkManager(
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private val emptyMedia = EmptyMediaHelper(context)
-    private val wifi24g = Wifi24gTransport(context) { appendLog(it) }
+    private val wifi24g = Wifi24gTransport(
+        context = context,
+        onLog = { appendLog(it) },
+        onTransportReady = { type, readySsid, readyCh ->
+            onWirelessTransportReady(type, readySsid, readyCh)
+        },
+    )
     private val uibcClient = UibcInputClient { appendLog(it) }
+    private var dhcpWatchdogRunnable: Runnable? = null
+    @Volatile
+    private var dhcpBaselineLine: String? = null
 
     // Dual independent WFD/RTSP + MediaCodec sinks
     private val primarySink: WfdStreamSink = WfdStreamSink(
@@ -180,22 +189,27 @@ class CarLinkManager(
         },
     )
 
+    @Volatile
+    private var portConflictHint: String? = null
+
     private val bleServer = BleDiscoveryServer(
         context = context,
         onLog = { appendLog(it) },
         onPinGenerated = { pin ->
+            val conflict = portConflictHint
             updateState {
                 copy(
                     phase = if (sessionActive) phase else LinkPhase.ADVERTISING,
                     pinCode = pin,
                     deviceName = prefs.carName,
-                    statusDetail = "ICCOA 2.0 广播就绪，手机确认配对码 $pin",
+                    statusDetail = conflict ?: "ICCOA 2.0 广播就绪，手机确认配对码 $pin",
                 )
             }
             FusionAppsProvider.notifyUpdated(context, connected = sessionActive, appCount = fusionApps.size)
         },
         onPhoneBleConnected = { mac ->
             updateState { copy(phase = LinkPhase.CONNECTING, statusDetail = "BLE 握手成功 ($mac)，等待 ${currentBandLabel()} 接入") }
+            scheduleSoftApDhcpWatchdog(mac)
         },
         wifiInfoProvider = { mfg -> wifi24g.buildBleConnectionJson(prefs.carName, mfg) },
         carNameProvider = { prefs.carName },
@@ -223,7 +237,15 @@ class CarLinkManager(
         authKeyPair = loadOrCreateAuthKeyPair(),
         audioManager = context.getSystemService(android.media.AudioManager::class.java),
         onLog = { appendLog(it) },
+        onPortConflict = { port, name ->
+            val hint = "端口 $port($name) 被占用，疑似 UCarHu 等同类互联正在后台运行，请先强停后重试"
+            portConflictHint = hint
+            appendLog("PORT CONFLICT: $hint")
+            updateState { copy(statusDetail = hint) }
+        },
         onAuthenticated = { phoneIp ->
+            portConflictHint = null
+            cancelSoftApDhcpWatchdog()
             sessionActive = true
             naviInfoSeenInSession = false
             if (!bleServer.lastReconnectZeroPin) {
@@ -691,7 +713,70 @@ class CarLinkManager(
 
     fun currentBandLabel(): String {
         val ch = if (wifi24g.channel > 0) wifi24g.channel else prefs.wifi24gChannel
-        return Wifi24gTransport.bandLabelForChannel(ch)
+        val band = Wifi24gTransport.bandLabelForChannel(ch)
+        return if (wifi24g.connectType == 1) "$band P2P" else band
+    }
+
+    private fun cancelSoftApDhcpWatchdog() {
+        dhcpWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        dhcpWatchdogRunnable = null
+    }
+
+    private fun scheduleSoftApDhcpWatchdog(phoneBleMac: String) {
+        cancelSoftApDhcpWatchdog()
+        if (wifi24g.connectType != 2) return
+        // Snapshot existing dnsmasq exhaustion marker before this connection attempt
+        Thread({
+            dhcpBaselineLine = wifi24g.latestDhcpExhaustionLine()
+        }, "DhcpBaseline").start()
+        val task = Runnable {
+            dhcpWatchdogRunnable = null
+            if (sessionActive || state.phase != LinkPhase.CONNECTING || wifi24g.connectType != 2) {
+                return@Runnable
+            }
+            Thread({
+                val latest = wifi24g.latestDhcpExhaustionLine()
+                val baseline = dhcpBaselineLine
+                if (latest != null && latest != baseline) {
+                    appendLog("CRITICAL: 检测到 820A 热点 DHCP 地址池耗尽 (192.168.5.2-14 仅 13 IP/3天租期) [$latest]")
+                    appendLog("Auto-recovery: 正在自动从 SoftAP 切至 Wi-Fi Direct P2P (192.168.49.x / 253 IP) 通道…")
+                    mainHandler.post {
+                        if (sessionActive) return@post
+                        updateState {
+                            copy(
+                                phase = LinkPhase.CONNECTING,
+                                statusDetail = "车机热点 13 IP 已耗尽，正在自动切换 P2P 通道…",
+                            )
+                        }
+                        wifi24g.switchToP2pGroup(
+                            preferredChannel = prefs.wifi24gChannel,
+                            dueToDhcpExhaustion = true,
+                        )
+                    }
+                } else {
+                    appendLog("SoftAP wait check (5s after BLE $phoneBleMac): no new dnsmasq exhaustion detected")
+                }
+            }, "DhcpWatchdog").start()
+        }
+        dhcpWatchdogRunnable = task
+        mainHandler.postDelayed(task, 5000L)
+    }
+
+    private fun onWirelessTransportReady(type: Int, readySsid: String, readyCh: Int) {
+        if (!started || sessionActive) return
+        if (type == 1 && wifi24g.dhcpFailoverActive) {
+            appendLog("DHCP failover complete -> P2P GO ready (SSID=$readySsid ch=$readyCh), restarting BLE advertise")
+            updateState {
+                copy(
+                    phase = LinkPhase.ADVERTISING,
+                    statusDetail = "已自动切换至 ${currentBandLabel()}（避开热点 13 IP 上限），请手机重连（配对码 ${bleServer.currentPin}）",
+                )
+            }
+            bleServer.restartAdvertise(regeneratePin = false)
+        } else {
+            // Refresh Home badge (e.g. 2.4G / 5G / 5G P2P) once transport settles
+            updateState { copy(deviceName = prefs.carName) }
+        }
     }
 
     fun ensureStarted() {
@@ -705,6 +790,7 @@ class CarLinkManager(
             )
         }
         appendLog("Starting pure Kotlin ICCOA 2.0 stack (${currentBandLabel()} mode=${prefs.wirelessMode.name}, ch=${prefs.wifi24gChannel})")
+        portConflictHint = null
         wifi24g.setupTransport(prefs.carName, prefs.wirelessMode, prefs.wifi24gChannel)
         sessionServer.start()
         primarySink.start()
@@ -730,6 +816,7 @@ class CarLinkManager(
 
     fun stop() {
         if (!started) return
+        cancelSoftApDhcpWatchdog()
         started = false
         sessionActive = false
         stopSensorReporter()

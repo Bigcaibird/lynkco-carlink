@@ -615,7 +615,7 @@
                     android:layout_height="wrap_content"
                     android:paddingStart="8dp"
                     android:paddingEnd="8dp"
-                    android:text="Lynk&amp;Co 820A · v0.1.1"
+                    android:text="Lynk&amp;Co 820A · v0.1.2"
                     android:textColor="@color/oem_text_hint"
                     android:textSize="11sp" />
             </LinearLayout>
@@ -707,7 +707,7 @@
                                     android:layout_width="0dp"
                                     android:layout_height="wrap_content"
                                     android:layout_weight="1"
-                                    android:text="仅热点（推荐）"
+                                    android:text="仅热点"
                                     android:textColor="@color/oem_text_main"
                                     android:textSize="@dimen/ui_body_text" />
 
@@ -716,7 +716,7 @@
                                     android:layout_width="0dp"
                                     android:layout_height="wrap_content"
                                     android:layout_weight="1"
-                                    android:text="热点 + P2P"
+                                    android:text="热点 + P2P（推荐）"
                                     android:textColor="@color/oem_text_main"
                                     android:textSize="@dimen/ui_body_text" />
 
@@ -725,7 +725,7 @@
                                     android:layout_width="0dp"
                                     android:layout_height="wrap_content"
                                     android:layout_weight="1"
-                                    android:text="仅 P2P"
+                                    android:text="仅 P2P（防13IP满）"
                                     android:textColor="@color/oem_text_main"
                                     android:textSize="@dimen/ui_body_text" />
                             </RadioGroup>

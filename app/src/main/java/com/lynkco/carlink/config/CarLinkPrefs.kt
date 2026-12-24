@@ -34,13 +34,13 @@ enum class ClusterTheme(val label: String, val accentColor: Int) {
 }
 
 enum class WirelessMode(val label: String) {
-    SOFTAP_ONLY("仅车机热点（推荐）"),
-    SOFTAP_AND_P2P("车机热点 + P2P"),
-    P2P_ONLY("仅 Wi-Fi P2P");
+    SOFTAP_ONLY("仅车机热点"),
+    SOFTAP_AND_P2P("车机热点 + P2P 兜底（推荐）"),
+    P2P_ONLY("仅 Wi-Fi P2P（253 IP）");
 
     companion object {
         fun fromName(name: String?): WirelessMode =
-            values().firstOrNull { it.name == name } ?: SOFTAP_ONLY
+            values().firstOrNull { it.name == name } ?: SOFTAP_AND_P2P
     }
 }
 
@@ -71,7 +71,7 @@ class CarLinkPrefs(context: Context) {
         }
 
     var wirelessMode: WirelessMode
-        get() = WirelessMode.fromName(sp.getString(KEY_WIRELESS_MODE, WirelessMode.SOFTAP_ONLY.name))
+        get() = WirelessMode.fromName(sp.getString(KEY_WIRELESS_MODE, WirelessMode.SOFTAP_AND_P2P.name))
         set(value) = sp.edit().putString(KEY_WIRELESS_MODE, value.name).apply()
 
     /** 优先 5GHz 信道 149（5745 MHz，零蓝牙同频干扰、无花屏）；如需 2.4GHz 可选 1 / 6 / 11 */

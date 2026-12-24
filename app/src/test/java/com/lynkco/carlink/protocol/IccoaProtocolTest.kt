@@ -805,4 +805,54 @@ class IccoaProtocolTest {
         assertTrue(IccoaSessionServer.supportsCenterFusionApps(IccoaProto.WorkModes.LYNKCO_DUAL_STREAM_DEFAULT))
         assertFalse(IccoaSessionServer.supportsCenterFusionApps(0x1)) // NORMAL_CAST mirror only
     }
+
+    @Test
+    fun legacySoftApChannelNeverReports5GWhenBandIs24G() {
+        // Real 820A OEM SoftAP: apBand=0 (2.4GHz), apChannel=0 (auto), user preferredChannel=149 (5GHz)
+        // Must report a 2.4GHz channel (6 -> 2437 MHz), NEVER 149 (5745 MHz)
+        val ch24 = Wifi24gTransport.resolveLegacySoftApChannel(apBand = 0, apChannel = 0, preferredChannel = 149)
+        assertEquals(6, ch24)
+        assertEquals("2.4G", Wifi24gTransport.bandLabelForChannel(ch24))
+
+        // Explicit 2.4GHz preferred channel preserved when apBand=0
+        assertEquals(11, Wifi24gTransport.resolveLegacySoftApChannel(apBand = 0, apChannel = 0, preferredChannel = 11))
+
+        // Explicit apChannel always wins
+        assertEquals(11, Wifi24gTransport.resolveLegacySoftApChannel(apBand = 0, apChannel = 11, preferredChannel = 149))
+        assertEquals(36, Wifi24gTransport.resolveLegacySoftApChannel(apBand = 1, apChannel = 36, preferredChannel = 149))
+
+        // 5GHz apBand=1 with apChannel=0 uses 5GHz preferred channel or 149
+        assertEquals(149, Wifi24gTransport.resolveLegacySoftApChannel(apBand = 1, apChannel = 0, preferredChannel = 149))
+        assertEquals(149, Wifi24gTransport.resolveLegacySoftApChannel(apBand = 1, apChannel = 0, preferredChannel = 6))
+
+        // Modern API (Android 11+): band=1 is 2.4GHz, band=2 is 5GHz
+        assertEquals(6, Wifi24gTransport.resolveModernSoftApChannel(modernBand = 1, modernChannel = 0, preferredChannel = 149))
+        assertEquals(149, Wifi24gTransport.resolveModernSoftApChannel(modernBand = 2, modernChannel = 0, preferredChannel = 6))
+    }
+
+    @Test
+    fun dhcpExhaustionLogDetectorMatchesRealXiaomi17DnsmasqTrace() {
+        val realLog = """
+            12-24 13:49:53.462 12220 12220 I dnsmasq : DHCP, IP range 192.168.5.2 -- 192.168.5.14, lease time 12h
+            12-24 13:50:01.013 12220 12220 I dnsmasq : 1538609157 Available DHCP range: 192.168.5.2 -- 192.168.5.14
+            12-24 13:50:01.013 12220 12220 I dnsmasq : 1538609157 client provides name: Xiaomi-17-Pro
+            12-24 13:50:01.013 12220 12220 I dnsmasq : 1538609157 Vendor class: android-dhcp-17
+            12-24 13:50:01.013 12220 12220 I dnsmasq : 1538609157 DHCPDISCOVER(wlan0) 7e:6f:29:c6:66:ae no address available
+            12-24 13:50:04.114 12220 12220 I dnsmasq : 1538609157 DHCPDISCOVER(wlan0) 7e:6f:29:c6:66:ae no address available
+        """.trimIndent()
+
+        assertTrue(Wifi24gTransport.isDhcpExhaustionLog(realLog))
+        val latest = Wifi24gTransport.extractLatestDhcpExhaustionLine(realLog)
+        assertNotNull(latest)
+        assertTrue(latest!!.contains("13:50:04.114"))
+        assertTrue(latest.contains("7e:6f:29:c6:66:ae"))
+
+        val healthyLog = """
+            12-24 13:49:53.462 12220 12220 I dnsmasq : DHCP, IP range 192.168.5.2 -- 192.168.5.14, lease time 12h
+            12-24 13:50:01.013 12220 12220 I dnsmasq : DHCPOFFER(wlan0) 192.168.5.6 7e:6f:29:c6:66:ae
+            12-24 13:50:01.020 12220 12220 I dnsmasq : DHCPACK(wlan0) 192.168.5.6 7e:6f:29:c6:66:ae Xiaomi-17-Pro
+        """.trimIndent()
+        assertFalse(Wifi24gTransport.isDhcpExhaustionLog(healthyLog))
+        assertNull(Wifi24gTransport.extractLatestDhcpExhaustionLine(healthyLog))
+    }
 }
