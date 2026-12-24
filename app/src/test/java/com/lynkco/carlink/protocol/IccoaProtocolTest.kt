@@ -855,4 +855,39 @@ class IccoaProtocolTest {
         assertFalse(Wifi24gTransport.isDhcpExhaustionLog(healthyLog))
         assertNull(Wifi24gTransport.extractLatestDhcpExhaustionLine(healthyLog))
     }
+
+    @Test
+    fun authScreenInfoMatchesThreeSegmentUCarFormatAndRtspM3IncludesDisplayModeIn1x() {
+        val cfg = IccoaProto.CarConfigSpec(
+            carBrMac = ByteArray(6),
+            screenWidth = 1920,
+            screenHeight = 1080,
+            dpi = 240,
+            videoWidth = 1920,
+            videoHeight = 1080,
+            fps = 60,
+            supportP2p = true,
+            supportSoftAp = true,
+            defaultChannel = 149,
+            realDpi = 240,
+        )
+        assertEquals("1920_1080_240", IccoaSessionServer.formatAuthScreenInfo(cfg))
+
+        val sink1x = WfdStreamSink(
+            channelId = 1,
+            rtspPort = 7236,
+            rtpPort = 15550,
+            fusionSupportedProvider = { false },
+            onLog = {},
+            onStreamState = {},
+        )
+        val resp = sink1x.buildRtspResponse(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0",
+            "3",
+            "wfd_video_formats\r\nwfd_audio_codecs\r\nwfd_client_rtp_ports\r\nwfd_uibc_capability\r\n",
+        )
+        assertTrue(resp.contains("hidc_cap_list=none;port=4321"))
+        assertTrue(resp.contains("wfd_car_display_mode: mode=0;display=1920:1080;dpi=240;fps=60"))
+        assertFalse(resp.contains("iccoa_support_fusion"))
+    }
 }

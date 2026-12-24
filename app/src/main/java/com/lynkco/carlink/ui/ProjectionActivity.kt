@@ -197,6 +197,14 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
 
                 override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
                     app.carLinkManager.appendLog("Projection textureSizeChanged ${width}x${height}")
+                    val surface = activeCenterSurface
+                    if (surface != null && surface.isValid && width > 0 && height > 0) {
+                        app.carLinkManager.rebindCenterSurfaceSize(
+                            surface,
+                            width.coerceAtLeast(360),
+                            height.coerceAtLeast(360),
+                        )
+                    }
                     applyVideoTransform()
                 }
 

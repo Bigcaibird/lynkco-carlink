@@ -40,14 +40,19 @@ class IccoaSessionServer(
     private val onAppStateChanged: (appId: Int, pkg: String, state: Int, castChannelId: Int, rotation: Int) -> Unit = { _, _, _, _, _ -> },
     private val onDisconnected: (String) -> Unit,
     private val onPortConflict: ((port: Int, name: String) -> Unit)? = null,
+    private val vendorProvider: () -> PhoneVendor = { PhoneVendor.GENERIC },
+    private val externalActivityMsProvider: () -> Long = { 0L },
+    private val dayOrNightModeProvider: () -> Int = { IccoaProto.DayOrNightMode.DAY },
+    private val onEcdhSharedSecretVerified: (phoneId: String, sharedSecret: ByteArray) -> Unit = { _, _ -> },
     audioManager: AudioManager? = null,
 ) {
     private val running = AtomicBoolean(false)
     private val sessionGen = AtomicLong(0L)
+    private val getUCarConfigSeenInGen = AtomicLong(0L)
     private val sendExec = Executors.newSingleThreadExecutor()
     private val sensorSendExec = Executors.newSingleThreadExecutor()
 
-    private val audioPlayer = IccoaAudioPlayer(audioManager, onLog)
+    private val audioPlayer = IccoaAudioPlayer(audioManager, vendorProvider, onLog)
 
     private var certServer: ServerSocket? = null
     private var authServer: ServerSocket? = null
@@ -81,6 +86,14 @@ class IccoaSessionServer(
 
     @Volatile
     var lastAuthProductName: String = ""
+        private set
+
+    @Volatile
+    var lastPhoneProtoVersion: Int = 0
+        private set
+
+    @Volatile
+    var lastAuthPhoneId: String = ""
         private set
 
     @Volatile
@@ -215,19 +228,18 @@ class IccoaSessionServer(
 
     fun sendPauseCast(castChannelId: Int = IccoaProto.Ports.RTSP_PRIMARY) {
         val compat10 = sessionCompat1x
-        // ICCOA 1.x (verified in UCar SDK v1.6.4 ControlIndex) ends at field 40 and does not define PAUSE_CAST (41).
-        if (compat10) {
-            onLog("PauseCast skipped in ICCOA 1.x session (method=41 undefined in 1.6.4)")
+        if (!supportsPauseCast(compat10, lastPhoneProtoVersion)) {
+            onLog("PauseCast skipped in legacy ICCOA 1.x session (protoVer=$lastPhoneProtoVersion < $ICCOA_PROTOCOL_VERSION_CODE_1_7)")
             return
         }
-        val payload = IccoaProto.encodePauseCast(castChannelId, compat10 = false)
+        val payload = IccoaProto.encodePauseCast(castChannelId, compat10 = compat10)
         val frame = IccoaFrame.createCarPb3(
             category = CmdCategory.CONTROL,
             methodIndex = IccoaProto.ControlMethod.PAUSE_CAST,
             messageType = MessageType.SEND,
             payload = payload,
         )
-        sendControlFrame(frame, "PauseCast(ch=$castChannelId)")
+        sendControlFrame(frame, "PauseCast(ch=$castChannelId, compat1x=$compat10)")
     }
 
     fun sendNotifySwitchDayOrNight(isNight: Boolean) {
@@ -339,14 +351,35 @@ class IccoaSessionServer(
     }
 
     fun sendDisconnect() {
-        val frame = IccoaFrame.createCarPb3(
-            category = CmdCategory.CONTROL,
-            methodIndex = IccoaProto.ControlMethod.DISCONNECT,
-            messageType = MessageType.SEND,
-            payload = ByteArray(0),
-        )
-        sendControlFrame(frame, "Disconnect")
+        val out = controlOut
+        val sock = activeControlSocket
+        // Clear activeControlSocket BEFORE closing so handleControlSocket's finally block
+        // does not fire a duplicate onDisconnected("控制通道已断开") after a clean local disconnect.
+        activeControlSocket = null
         controlOut = null
+        sessionKey = null
+        audioPlayer.disconnect()
+        if (out != null) {
+            val frame = IccoaFrame.createCarPb3(
+                category = CmdCategory.CONTROL,
+                methodIndex = IccoaProto.ControlMethod.DISCONNECT,
+                messageType = MessageType.SEND,
+                payload = ByteArray(0),
+            )
+            val bytes = frame.encode()
+            sendExec.execute {
+                try {
+                    out.write(bytes)
+                    out.flush()
+                    onLog("TX -> Disconnect (seq=${frame.seqId}, len=${bytes.size}B)")
+                } catch (_: Throwable) {
+                } finally {
+                    try { sock?.close() } catch (_: Throwable) {}
+                }
+            }
+        } else {
+            try { sock?.close() } catch (_: Throwable) {}
+        }
     }
 
     private fun acceptLoop(port: Int, name: String, handler: (Socket) -> Unit) {
@@ -410,6 +443,8 @@ class IccoaSessionServer(
 
             val sessionAgreementKeyPair = IccoaCrypto.generateEcKeyPair()
             var pendingSessionKey: ByteArray? = null
+            var pendingSharedSecret: ByteArray? = null
+            var pendingPhoneId = ""
 
             while (running.get() && !socket.isClosed) {
                 val frame = IccoaFrame.readFromStream(input)
@@ -418,7 +453,10 @@ class IccoaSessionServer(
                         val authReq = IccoaProto.decodeAuthRequest(frame.payload)
                         lastPhoneWorkModes = authReq.workModes
                         lastAuthProductName = authReq.productName
-                        onLog("AUTH request from $peerIp (${authReq.productName}, protoVer=${authReq.version}, phoneModes=0x${Integer.toHexString(authReq.workModes)}, Na=${authReq.randomNa.size}B, confirmed=${authReq.userConfirmed})")
+                        lastPhoneProtoVersion = authReq.version
+                        lastAuthPhoneId = authReq.phoneId
+                        pendingPhoneId = authReq.phoneId
+                        onLog("AUTH request from $peerIp (${authReq.productName}, id=${authReq.phoneId}, protoVer=${authReq.version}, phoneModes=0x${Integer.toHexString(authReq.workModes)}, Na=${authReq.randomNa.size}B, confirmed=${authReq.userConfirmed})")
 
                         val nb = IccoaCrypto.randomBytes(32)
                         val isQuickReconnect = authReq.authPk.isEmpty()
@@ -451,6 +489,7 @@ class IccoaSessionServer(
                         if (authReq.agreementPk.size >= 64) {
                             val peerAgPk = IccoaCrypto.decodeRawPublicKey(authReq.agreementPk)
                             val shared = IccoaCrypto.ecdhSharedSecret(sessionAgreementKeyPair.private, peerAgPk)
+                            pendingSharedSecret = shared
                             pendingSessionKey = IccoaCrypto.deriveSessionKey(shared, authReq.randomNa + nb)
                         }
 
@@ -460,7 +499,7 @@ class IccoaSessionServer(
                         )
                         sessionCompat1x = compat10
                         val cfg = carConfigProvider()
-                        val screenInfo = "${cfg.screenWidth}_${cfg.screenHeight}_${cfg.dpi}_${cfg.videoWidth}_${cfg.videoHeight}"
+                        val screenInfo = formatAuthScreenInfo(cfg)
                         val negotiatedVer = selectAuthProtocolVersion(
                             phoneVersion = authReq.version,
                             protocolCompat10 = compat10,
@@ -470,6 +509,10 @@ class IccoaSessionServer(
                             carWorkModes = cfg.workModes,
                             protocolCompat10 = compat10,
                         )
+                        val authDayNight = dayOrNightModeProvider().let {
+                            if (it == IccoaProto.DayOrNightMode.NIGHT) IccoaProto.DayOrNightMode.NIGHT
+                            else IccoaProto.DayOrNightMode.DAY
+                        }
                         val respPayload = IccoaProto.encodeAuthResponse(
                             version = negotiatedVer,
                             authPk = myAuthPk,
@@ -479,7 +522,7 @@ class IccoaSessionServer(
                             randomNb = nb,
                             resultCode = authResultCode,
                             workModes = authWorkModes,
-                            dayOrNightMode = 2,
+                            dayOrNightMode = authDayNight,
                             screenInfo = screenInfo,
                         )
                         val respFrame = IccoaFrame.createCarPb3(
@@ -491,7 +534,7 @@ class IccoaSessionServer(
                         )
                         output.write(respFrame.encode())
                         output.flush()
-                        onLog("AUTH response sent (quickReconnect=$isQuickReconnect, autoCompat1x=$compat10, ver=$negotiatedVer, workModes=0x${Integer.toHexString(authWorkModes)}, cfgModes=0x${Integer.toHexString(cfg.workModes)})")
+                        onLog("AUTH response sent (quickReconnect=$isQuickReconnect, autoCompat1x=$compat10, ver=$negotiatedVer, workModes=0x${Integer.toHexString(authWorkModes)}, cfgModes=0x${Integer.toHexString(cfg.workModes)}, screenInfo=$screenInfo)")
                     }
                     IccoaProto.AuthMethod.GET_ATTRIBUTES_REQUEST -> {
                         val reqJson = IccoaProto.decodeGetAttributesRequest(frame.payload)
@@ -525,12 +568,23 @@ class IccoaSessionServer(
                         sessionKey = key
                         lastAuthResult = "confirm-verified(ip=$decryptedIp)"
                         onLog("AUTH confirm verified! cipher=${cipher.size}B decrypted='$decryptedIp' -> PIN & ECDH VERIFIED")
+                        pendingSharedSecret?.let { shared ->
+                            try {
+                                onEcdhSharedSecretVerified(pendingPhoneId, shared.copyOf())
+                            } catch (t: Throwable) {
+                                onLog("ECDH bleLinkKey export skipped: ${t.message}")
+                            } finally {
+                                shared.fill(0)
+                                pendingSharedSecret = null
+                            }
+                        }
                         val myGen = sessionGen.incrementAndGet()
-                        onAuthenticated(peerIp)
+                        // Match UCarAdapter.startUCarChannel order: open CONTROL/SENSOR/CERT/MEDIA before WFD/RTSP
                         connectControlAsClient(peerIp, myGen)
                         connectSensorAsClient(peerIp, myGen)
                         connectCertAsClient(peerIp)
                         audioPlayer.connect(peerIp) { sessionKey }
+                        onAuthenticated(peerIp)
                         break
                     }
                     else -> {
@@ -621,7 +675,9 @@ class IccoaSessionServer(
                     out.write(frame.encode())
                     out.flush()
                     onLog("CERT pushed (${certBytes.size}B, try #$attempt) -> $phoneIp:${IccoaProto.Ports.CERT}")
-                    sock.close()
+                    try { sock.shutdownOutput() } catch (_: Throwable) {}
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) {}
+                    try { sock.close() } catch (_: Throwable) {}
                     return@Thread
                 } catch (t: Throwable) {
                     onLog("CERT client push try #$attempt failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -677,17 +733,33 @@ class IccoaSessionServer(
             val input = DataInputStream(socket.getInputStream())
             val output = DataOutputStream(socket.getOutputStream())
             controlOut = output
+            lastControlRxMs = System.currentTimeMillis()
             onLog("CONTROL channel output stream ready -> waiting for GetUCarConfigRequest")
             // Car -> phone heartbeat (SEND every 2s). The phone SDK treats only SEND/received
             // heartbeat as proof of connection (RES frames are consumed by its request manager),
             // so without this the phone UI stays "未连接" even though control/media are alive.
-            startHeartbeatLoop(socket)
+            startHeartbeatLoop(socket, peerIp)
             if (!sessionCompat1x) {
                 sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
+            }
+            // Xiaomi CarWith 4.0.25 does not initiate GetUCarConfigRequest(24) on wireless cast,
+            // yet handles GetAppListRequest(26) when phoneWorkModes advertises APP_FULLSCREEN_CAST(0x4).
+            if (supportsCenterFusionApps(lastPhoneWorkModes)) {
+                val expectedGen = myGen
+                Thread({
+                    try { Thread.sleep(1_200L) } catch (_: InterruptedException) { return@Thread }
+                    if (running.get() && sessionGen.get() == expectedGen &&
+                        activeControlSocket === socket && getUCarConfigSeenInGen.get() != expectedGen
+                    ) {
+                        onLog("CONTROL proactive GetAppList fallback (phone skipped GetUCarConfigRequest, phoneModes=0x${Integer.toHexString(lastPhoneWorkModes)})")
+                        sendGetAppList()
+                    }
+                }, "IccoaAppListFallback").start()
             }
             var firstHeartbeatLogged = false
             while (running.get() && !socket.isClosed) {
                 val rawFrame = IccoaFrame.readFromStream(input)
+                lastControlRxMs = System.currentTimeMillis()
                 val key = sessionKey
                 val plainPayload = if (key != null && rawFrame.payload.size > 24) {
                     try {
@@ -732,8 +804,13 @@ class IccoaSessionServer(
         }
     }
 
-    private fun startHeartbeatLoop(socket: Socket) {
+    @Volatile
+    private var lastControlRxMs: Long = 0L
+
+    private fun startHeartbeatLoop(socket: Socket, peerIp: String) {
         Thread({
+            var hbSeq = 0
+            var unreachableStrikes = 0
             while (running.get() && !socket.isClosed && activeControlSocket === socket) {
                 val frame = IccoaFrame.createCarPb3(
                     category = CmdCategory.CONTROL,
@@ -741,7 +818,38 @@ class IccoaSessionServer(
                     messageType = MessageType.SEND,
                     payload = IccoaProto.encodeHeartbeat(System.currentTimeMillis()),
                 )
-                sendControlFrame(frame, null)
+                hbSeq++
+                sendControlFrame(frame, if (hbSeq == 1) "HEARTBEAT #1" else null)
+                val now = System.currentTimeMillis()
+                // Cross-channel activity check: Xiaomi CarWith does not send CONTROL heartbeats
+                // while streaming video/audio over RTP/MEDIA. Never run ICMP isReachable() or
+                // tear down a session while any channel (CONTROL, RTP/RTSP, MEDIA) is active.
+                val lastAnyActivity = maxOf(
+                    lastControlRxMs,
+                    audioPlayer.lastAudioRxMs,
+                    externalActivityMsProvider(),
+                )
+                val idleMs = now - lastAnyActivity
+                if (idleMs >= 12_000L && peerIp != "unknown") {
+                    val reachable = try {
+                        java.net.InetAddress.getByName(peerIp).isReachable(1500)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!reachable) {
+                        unreachableStrikes++
+                        onLog("CONTROL peer $peerIp silent across all channels (${idleMs}ms) & unreachable (strike=$unreachableStrikes/3)")
+                        if (unreachableStrikes >= 3) {
+                            onLog("CONTROL peer $peerIp unreachable after 3 strikes -> closing stale session")
+                            try { socket.close() } catch (_: Throwable) {}
+                            break
+                        }
+                    } else {
+                        unreachableStrikes = 0
+                    }
+                } else {
+                    unreachableStrikes = 0
+                }
                 try {
                     Thread.sleep(2000L)
                 } catch (_: InterruptedException) {
@@ -772,13 +880,14 @@ class IccoaSessionServer(
                 methodIndex = 0,
                 payload = ByteArray(0),
             )
-            sendControlFrame(ack, null)
+            sendControlFrame(ack, "ACK(method=${frame.methodIndex})")
         }
         when (frame.methodIndex) {
             IccoaProto.ControlMethod.HEARTBEAT -> {
                 // Phone heartbeat received; car keeps connection alive with its own periodic SEND heartbeat.
             }
             IccoaProto.ControlMethod.GET_UCAR_CONFIG_REQUEST -> {
+                getUCarConfigSeenInGen.set(sessionGen.get())
                 val cfg = carConfigProvider()
                 val resp = IccoaFrame.createCarPb3(
                     category = CmdCategory.CONTROL,
@@ -904,7 +1013,13 @@ class IccoaSessionServer(
                 onNavigationReceived(navi)
             }
             IccoaProto.ControlMethod.DISCONNECT -> {
+                val sock = activeControlSocket
+                // Prevent handleControlSocket's finally block from emitting a duplicate onDisconnected
+                activeControlSocket = null
+                controlOut = null
+                sessionKey = null
                 audioPlayer.disconnect()
+                try { sock?.close() } catch (_: Throwable) {}
                 onDisconnected("手机端主动断开连接")
             }
             else -> {
@@ -915,6 +1030,7 @@ class IccoaSessionServer(
 
     private fun sendControlFrame(frame: IccoaFrame, logLabel: String?, delayMs: Long = 0L) {
         val out = controlOut ?: return
+        val sock = activeControlSocket
         val key = sessionKey
         val wireFrame = if (key != null && frame.payload.isNotEmpty()) {
             frame.copy(payload = IccoaCrypto.encryptUCarPayload(key, frame.payload))
@@ -930,14 +1046,32 @@ class IccoaSessionServer(
                 if (logLabel != null) onLog("TX -> $logLabel (seq=${wireFrame.seqId}, len=${bytes.size}B)")
             } catch (t: Throwable) {
                 onLog("TX failed: ${t.message}")
+                if (t is java.io.IOException && sock != null && activeControlSocket === sock) {
+                    onLog("CONTROL TX fatal IOException -> closing broken socket")
+                    try { sock.close() } catch (_: Throwable) {}
+                }
             }
         }
     }
 
     companion object {
         const val ICCOA_PROTOCOL_VERSION_CODE_1_5 = 1281
+        const val ICCOA_PROTOCOL_VERSION_CODE_1_7 = 1793
         const val AUTH_RESULT_OK = 0
         const val AUTH_RESULT_RESTART_NORMAL_PAIRING = 1
+
+        /**
+         * CarWith 4.0.25 (`protoVer = 1793`, ICCOA 1.7) implements `PAUSE_CAST (method=41)` in
+         * `ControlChannel.java:850`, whereas legacy ICCOA 1.5/1.6.4 stops at field 40.
+         */
+        internal fun supportsPauseCast(
+            sessionCompat1x: Boolean,
+            phoneProtoVersion: Int,
+        ): Boolean = !sessionCompat1x || phoneProtoVersion >= ICCOA_PROTOCOL_VERSION_CODE_1_7
+
+        /** Standard ICCOA AuthResponse.screenInfo format (`videoW_videoH_realDpi`, 3 segments, verified from UCarAdapter). */
+        internal fun formatAuthScreenInfo(cfg: IccoaProto.CarConfigSpec): String =
+            "${cfg.videoWidth}_${cfg.videoHeight}_${cfg.realDpi}"
 
         internal fun resolveSessionCompat1x(
             phoneWorkModes: Int,

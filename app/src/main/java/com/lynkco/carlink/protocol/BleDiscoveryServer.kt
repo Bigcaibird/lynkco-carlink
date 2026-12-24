@@ -28,16 +28,21 @@ import java.util.UUID
  * - Exposes UnionShare GATT service 2abcc850-9935-4f8a-ba84-123456789100
  *   - Client Info char:            2abcc850-9935-4f8a-ba84-123456789101 (Write)
  *   - Server Connection Info char: 2abcc850-9935-4f8a-ba84-123456789102 (Read / Notify)
- * - Includes 30-second stop+start advertise watchdog so dismissed phone popups return automatically.
+ * - Ported from MiAuto: 30-second stop+start advertise watchdog (new serialByte so dismissed
+ *   phone popups return & stalled CONNECTING recovers), 1500ms self-stop error suppression,
+ *   non-placeholder persisted carId, and deferred ServerConnectionInfo push for dynamic
+ *   P2P/SoftAP negotiation based on phone ClientInfo `expectConnectType`.
  */
 class BleDiscoveryServer(
     private val context: Context,
     private val onLog: (String) -> Unit,
     private val onPinGenerated: (String) -> Unit,
-    private val onPhoneBleConnected: (String) -> Unit,
-    private val wifiInfoProvider: (phoneManufacturer: String) -> JSONObject,
+    private val onPhoneBleConnected: (String, BleClientInfo) -> Boolean,
+    private val wifiInfoProvider: (BleClientInfo) -> JSONObject,
     private val carNameProvider: () -> String = { "Lynk&Co 820A" },
     private val protocolCompat10Provider: () -> Boolean = { false },
+    private val onWatchdogRefresh: () -> Unit = {},
+    private val bleLinkKeyProvider: (phoneId: String) -> ByteArray? = { null },
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val random = SecureRandom()
@@ -48,6 +53,10 @@ class BleDiscoveryServer(
 
     @Volatile
     var currentPin: String = generatePin()
+        private set
+
+    @Volatile
+    var lastClientInfo: BleClientInfo = BleClientInfo()
         private set
 
     @Volatile
@@ -75,13 +84,21 @@ class BleDiscoveryServer(
     @Volatile
     private var lastAdvertiseError = -1
     @Volatile
+    private var lastStopAdvAtMs = 0L
+    @Volatile
     private var lastGattError = ""
+    private val pendingPushLock = Any()
+    private var pendingServerInfoDevice: BluetoothDevice? = null
+    private var pendingServerInfoFallback: Runnable? = null
+    private var pendingPushGen: Int = 0
     private val cccdEnabled = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val activeEnvelopeSessions = java.util.concurrent.ConcurrentHashMap<String, BleBootstrapCrypto.BleEnvelopeSession>()
 
     private val watchdog = Runnable {
         if (!active || pausedForSession) return@Runnable
-        onLog("BLE Watchdog: 60s stop+start refresh (new serial=${(serialByte + 1) and 0xFF}, keeping PIN)")
+        onLog("BLE Watchdog: 30s stop+start refresh (new serial=${(serialByte + 1) and 0xFF}, keeping PIN)")
         // Keep currentPin stable during background refresh so user typing PIN on phone isn't invalidated
+        onWatchdogRefresh()
         restartAdvertise(regeneratePin = false)
     }
 
@@ -117,6 +134,11 @@ class BleDiscoveryServer(
         override fun onStartFailure(errorCode: Int) {
             isAdvertising = false
             lastAdvertiseError = errorCode
+            val sinceStop = android.os.SystemClock.elapsedRealtime() - lastStopAdvAtMs
+            if (sinceStop in 0..SELF_STOP_ERROR_WINDOW_MS) {
+                onLog("BLE Advertise benign callback code=$errorCode within ${sinceStop}ms of stopAdvertising (suppressed)")
+                return
+            }
             onLog("BLE Advertise failed code=$errorCode (expected on AVD without BLE hardware)")
         }
     }
@@ -152,6 +174,7 @@ class BleDiscoveryServer(
 
     fun pauseForActiveSession() {
         pausedForSession = true
+        clearPendingServerInfoPush()
         mainHandler.removeCallbacks(watchdog)
         stopAdvertiseInternal()
         onLog("BLE paused for active session (advertising stopped, GATT server kept)")
@@ -162,6 +185,34 @@ class BleDiscoveryServer(
         onLog("BLE resume after session: active=$active")
         if (active) {
             restartAdvertise(regeneratePin = true)
+        }
+    }
+
+    /**
+     * Pushes a deferred ServerConnectionInfo GATT notification once dynamic transport
+     * preparation (e.g. switching SoftAP <-> P2P for `expectConnectType`) completes.
+     * Thread-safe against Binder/Main races via [pendingPushLock].
+     */
+    fun notifyPendingTransportReady() {
+        val dev = synchronized(pendingPushLock) {
+            val d = pendingServerInfoDevice ?: return
+            pendingPushGen++
+            pendingServerInfoFallback?.let { mainHandler.removeCallbacks(it) }
+            pendingServerInfoFallback = null
+            pendingServerInfoDevice = null
+            d
+        }
+        mainHandler.post {
+            pushServerConnectionInfo(dev, "deferred-transport-ready")
+        }
+    }
+
+    private fun clearPendingServerInfoPush() {
+        synchronized(pendingPushLock) {
+            pendingPushGen++
+            pendingServerInfoFallback?.let { mainHandler.removeCallbacks(it) }
+            pendingServerInfoFallback = null
+            pendingServerInfoDevice = null
         }
     }
 
@@ -186,6 +237,7 @@ class BleDiscoveryServer(
     fun stop() {
         active = false
         onLog("BLE stop")
+        clearPendingServerInfoPush()
         mainHandler.removeCallbacks(watchdog)
         stopAdvertiseInternal()
         if (btReceiverRegistered) {
@@ -261,6 +313,9 @@ class BleDiscoveryServer(
                     BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
                 )
             )
+            // Keep exact characteristic order (9101 -> 9102) without inserting unused characteristics
+            // in between: previously paired phones (e.g. vivo Jovi InCar) cache GATT attribute handles
+            // and silently drop ServerConnectionInfo notifications if 9102's handle shifts.
             service.addCharacteristic(clientInfoChar)
             service.addCharacteristic(serverConnChar)
             val added = server.addService(service)
@@ -279,6 +334,7 @@ class BleDiscoveryServer(
         gattServer = null
         synchronized(writeCache) { writeCache.clear() }
         cccdEnabled.clear()
+        activeEnvelopeSessions.clear()
         try {
             old.close()
             onLog("BLE GATT server closed ($reason)")
@@ -352,6 +408,7 @@ class BleDiscoveryServer(
 
     @SuppressLint("MissingPermission")
     private fun stopAdvertiseInternal() {
+        lastStopAdvAtMs = android.os.SystemClock.elapsedRealtime()
         try {
             advertiser?.stopAdvertising(advertiseCallback)
         } catch (t: Throwable) {
@@ -383,6 +440,15 @@ class BleDiscoveryServer(
             } else if (newState == android.bluetooth.BluetoothProfile.STATE_DISCONNECTED) {
                 synchronized(writeCache) { writeCache.remove(device.address) }
                 cccdEnabled.remove(device.address)
+                activeEnvelopeSessions.remove(device.address)
+                synchronized(pendingPushLock) {
+                    if (pendingServerInfoDevice?.address == device.address) {
+                        pendingPushGen++
+                        pendingServerInfoFallback?.let { mainHandler.removeCallbacks(it) }
+                        pendingServerInfoFallback = null
+                        pendingServerInfoDevice = null
+                    }
+                }
             }
         }
 
@@ -419,7 +485,11 @@ class BleDiscoveryServer(
         ) {
             onLog("BLE GATT read: dev=${device.address} uuid=${characteristic.uuid} offset=$offset")
             if (characteristic.uuid == SERVER_CONN_INFO_CHAR_UUID) {
-                val payload = buildServerConnectionPayload()
+                val switching = synchronized(pendingPushLock) { pendingServerInfoDevice?.address == device.address }
+                if (switching) {
+                    onLog("BLE GATT read ServerConnectionInfo while transport switch is in flight (will also push indication when ready)")
+                }
+                val payload = buildServerConnectionPayload(device.address)
                 val slice = if (offset < payload.size) payload.copyOfRange(offset, payload.size) else ByteArray(0)
                 val ok = gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
                 onLog("BLE read ServerConnectionInfo offset=$offset slice=${slice.size}B/${payload.size}B sendResponse=$ok")
@@ -471,37 +541,141 @@ class BleDiscoveryServer(
 
     @SuppressLint("MissingPermission")
     private fun handleCompleteClientInfo(device: BluetoothDevice, data: ByteArray) {
-        val text = data.toString(Charsets.UTF_8)
-        lastReconnectZeroPin = text.contains("\"pinCodeOrAuthentication\":\"000000\"")
-        try {
-            val j = JSONObject(text)
-            lastPhoneManufacturer = j.optString("manufactures").ifBlank { j.optString("manufacturer") }
-            lastPhoneModel = j.optString("model").ifBlank { j.optString("name") }
-        } catch (t: Throwable) {
-            onLog("BLE ClientInfo JSON parse failed: ${t.javaClass.simpleName}: ${t.message}")
+        val rawText = data.toString(Charsets.UTF_8)
+        val text = if (BleBootstrapCrypto.isEncryptedEnvelope(rawText)) {
+            val carIdLowerHex = BleBootstrapCrypto.formatCarIdLowerHex(readRealBtMacBytes())
+            val peekedPhoneId = BleBootstrapCrypto.peekPhoneId(rawText)
+            val storedKey = if (peekedPhoneId.isNotEmpty()) bleLinkKeyProvider(peekedPhoneId) else null
+            when (
+                val res = BleBootstrapCrypto.decryptClientInfo(
+                    envelopeJson = rawText,
+                    carIdLowerHex = carIdLowerHex,
+                    pin = currentPin,
+                    bleLinkKey = storedKey,
+                )
+            ) {
+                is BleBootstrapCrypto.DecryptResult.Success -> {
+                    activeEnvelopeSessions[device.address] = res.session
+                    onLog("BLE ble-wrap-v1 decrypted ClientInfo (mode=${res.session.mode}, phoneId=${res.session.phoneId}, plainLen=${res.plainJson.length}B) from ${device.address}")
+                    res.plainJson
+                }
+                is BleBootstrapCrypto.DecryptResult.NeedPin -> {
+                    activeEnvelopeSessions.remove(device.address)
+                    onLog("BLE ble-wrap-v1 history decrypt unavailable (${res.reason}) -> sending 'need pin' error envelope to ${device.address}")
+                    pushRawServerInfoPayload(
+                        device,
+                        BleBootstrapCrypto.buildErrorEnvelope(1001, BleBootstrapCrypto.ERR_MSG_NEED_PIN).toByteArray(Charsets.UTF_8),
+                        "ble-wrap-need-pin",
+                    )
+                    return
+                }
+                is BleBootstrapCrypto.DecryptResult.PinMismatch -> {
+                    activeEnvelopeSessions.remove(device.address)
+                    onLog("BLE ble-wrap-v1 pin decrypt mismatch (${res.reason}) -> sending 'pin mismatch' error envelope to ${device.address}")
+                    pushRawServerInfoPayload(
+                        device,
+                        BleBootstrapCrypto.buildErrorEnvelope(1002, BleBootstrapCrypto.ERR_MSG_PIN_MISMATCH).toByteArray(Charsets.UTF_8),
+                        "ble-wrap-pin-mismatch",
+                    )
+                    return
+                }
+                is BleBootstrapCrypto.DecryptResult.Invalid -> {
+                    activeEnvelopeSessions.remove(device.address)
+                    onLog("BLE ble-wrap-v1 invalid envelope (${res.reason}) -> ignoring ClientInfo from ${device.address}")
+                    return
+                }
+            }
+        } else {
+            activeEnvelopeSessions.remove(device.address)
+            rawText
         }
-        onLog("BLE ClientInfo complete (${data.size}B, mfg=$lastPhoneManufacturer, model=$lastPhoneModel, reconnectZero=$lastReconnectZeroPin, effectivePin=$effectiveAuthPin) from ${device.address}: ${text.take(512)}")
+        val info = VendorCompatPolicy.parseBleClientInfo(text)
+        lastClientInfo = info
+        lastReconnectZeroPin = info.isReconnectZeroPin
+        lastPhoneManufacturer = info.manufacturer
+        lastPhoneModel = info.model
+        onLog(
+            "BLE ClientInfo complete (${data.size}B, vendor=${info.vendor.displayName}, mfg=${info.manufacturer}, " +
+                "model=${info.model}, band=${info.band}, ch=${info.channel}, expectType=${info.expectConnectType}, " +
+                "oppoPrefix=${info.requiresDirectIccoaSsidPrefix}, reconnectZero=$lastReconnectZeroPin, " +
+                "effectivePin=$effectiveAuthPin) from ${device.address}: ${text.take(512)}",
+        )
         if (active && !pausedForSession) {
             scheduleWatchdog()
         }
-        onPhoneBleConnected(device.address)
+        // Arm pendingServerInfoDevice BEFORE calling onPhoneBleConnected so a synchronous or
+        // fast-path onTransportReady -> notifyPendingTransportReady() callback can never miss it.
+        val myGen = synchronized(pendingPushLock) {
+            pendingServerInfoFallback?.let { mainHandler.removeCallbacks(it) }
+            pendingServerInfoFallback = null
+            pendingServerInfoDevice = device
+            ++pendingPushGen
+        }
+        val transportReadyNow = onPhoneBleConnected(device.address, info)
+        if (transportReadyNow) {
+            val shouldPushImmediate = synchronized(pendingPushLock) {
+                if (pendingPushGen == myGen && pendingServerInfoDevice === device) {
+                    pendingPushGen++
+                    pendingServerInfoFallback?.let { mainHandler.removeCallbacks(it) }
+                    pendingServerInfoFallback = null
+                    pendingServerInfoDevice = null
+                    true
+                } else {
+                    false // already pushed by notifyPendingTransportReady()
+                }
+            }
+            if (shouldPushImmediate) {
+                pushServerConnectionInfo(device, "immediate")
+            }
+        } else {
+            val fallback = Runnable {
+                val dev = synchronized(pendingPushLock) {
+                    if (pendingPushGen != myGen || pendingServerInfoDevice !== device) return@Runnable
+                    pendingPushGen++
+                    pendingServerInfoFallback = null
+                    pendingServerInfoDevice = null
+                    device
+                }
+                onLog("BLE deferred ServerConnectionInfo wait timeout (4.5s) -> pushing best available transport info")
+                pushServerConnectionInfo(dev, "fallback-timeout")
+            }
+            val stillPending = synchronized(pendingPushLock) {
+                if (pendingPushGen == myGen && pendingServerInfoDevice === device) {
+                    pendingServerInfoFallback = fallback
+                    true
+                } else {
+                    false // notifyPendingTransportReady() already fired while prepareForClientRequest ran
+                }
+            }
+            if (stillPending) {
+                onLog("BLE holding ServerConnectionInfo until negotiated transport (expectType=${info.expectConnectType}) is ready")
+                mainHandler.postDelayed(fallback, DEFERRED_SERVER_INFO_TIMEOUT_MS)
+            }
+        }
+    }
 
-        // Push ServerConnectionInfo back to phone via GATT notification/indication
+    @SuppressLint("MissingPermission")
+    private fun pushServerConnectionInfo(device: BluetoothDevice, reason: String) {
+        val payload = buildServerConnectionPayload(device.address)
+        pushRawServerInfoPayload(device, payload, reason)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun pushRawServerInfoPayload(device: BluetoothDevice, payload: ByteArray, reason: String) {
         val server = gattServer
         if (server == null) {
-            onLog("BLE notify skipped: gattServer is null")
+            onLog("BLE notify skipped ($reason): gattServer is null")
             return
         }
         val char = server.getService(SHARE_SERVICE_UUID)?.getCharacteristic(SERVER_CONN_INFO_CHAR_UUID)
         if (char == null) {
-            onLog("BLE notify skipped: ServerConnectionInfo characteristic missing")
+            onLog("BLE notify skipped ($reason): ServerConnectionInfo characteristic missing")
             return
         }
-        val payload = buildServerConnectionPayload()
         char.value = payload
         val ok = server.notifyCharacteristicChanged(device, char, true)
         val cccd = device.address in cccdEnabled
-        onLog("BLE pushed ServerConnectionInfo (${payload.size}B, ok=$ok, cccdEnabled=$cccd, props=0x${Integer.toHexString(char.properties)}) -> ${device.address}")
+        onLog("BLE pushed ServerConnectionInfo [$reason] (${payload.size}B, ok=$ok, cccdEnabled=$cccd, props=0x${Integer.toHexString(char.properties)}) -> ${device.address}")
     }
 
     fun diagnosticSnapshot(): String = buildString {
@@ -525,29 +699,28 @@ class BleDiscoveryServer(
         }
     }
 
-    private fun buildServerConnectionPayload(): ByteArray {
-        val json = wifiInfoProvider(lastPhoneManufacturer)
-        onLog("ServerConnectionInfo JSON: $json")
-        return json.toString().toByteArray(Charsets.UTF_8)
+    private fun buildServerConnectionPayload(deviceAddress: String? = null): ByteArray {
+        val json = wifiInfoProvider(lastClientInfo)
+        val plain = json.toString()
+        val session = deviceAddress?.let { activeEnvelopeSessions[it] }
+        if (session != null) {
+            val carIdLowerHex = BleBootstrapCrypto.formatCarIdLowerHex(readRealBtMacBytes())
+            val wrapped = BleBootstrapCrypto.encryptServerInfo(plain, carIdLowerHex, session)
+            onLog("ServerConnectionInfo JSON (ble-wrap-v1 mode=${session.mode}): $plain")
+            return wrapped.toByteArray(Charsets.UTF_8)
+        }
+        onLog("ServerConnectionInfo JSON: $plain")
+        return plain.toByteArray(Charsets.UTF_8)
     }
 
-    private fun readRealBtMacBytes(): ByteArray {
-        val macStr = try {
-            android.provider.Settings.Secure.getString(context.contentResolver, "bluetooth_address")
-        } catch (_: Throwable) {
-            null
-        }.orEmpty()
-        val parts = macStr.split(":")
-        if (parts.size == 6) {
-            return ByteArray(6) { i -> parts[i].toIntOrNull(16)?.toByte() ?: 0 }
-        }
-        return byteArrayOf(0x02, 0x00, 0x00, 0x82.toByte(), 0x0A, 0x01)
-    }
+    private fun readRealBtMacBytes(): ByteArray = CarIdentityPolicy.resolveCarIdBytes(context)
 
     private fun generatePin(): String = "%06d".format(random.nextInt(1_000_000))
 
     companion object {
-        private const val WATCHDOG_MS = 60_000L
+        private const val WATCHDOG_MS = 30_000L
+        private const val SELF_STOP_ERROR_WINDOW_MS = 1_500L
+        private const val DEFERRED_SERVER_INFO_TIMEOUT_MS = 4_500L
         val ADV_SERVICE_UUID: UUID = UUID.fromString("0000FCFB-0000-1000-8000-00805F9B34FB")
         val ADV_CAR_INFO_1_UUID: UUID = UUID.fromString("00000001-0000-1000-8000-00805F9B34FB")
         val ADV_CAR_INFO_2_UUID: UUID = UUID.fromString("00000002-0000-1000-8000-00805F9B34FB")

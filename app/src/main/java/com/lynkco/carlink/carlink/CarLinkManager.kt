@@ -16,12 +16,20 @@ import com.lynkco.carlink.config.VivoDesktopMode
 import com.lynkco.carlink.config.WirelessMode
 import com.lynkco.carlink.diagnostics.DiagnosticLogger
 import com.lynkco.carlink.ipc.FusionAppsProvider
+import com.lynkco.carlink.protocol.BleBootstrapCrypto
+import com.lynkco.carlink.protocol.BleClientInfo
 import com.lynkco.carlink.protocol.BleDiscoveryServer
+import com.lynkco.carlink.protocol.CarIdentityPolicy
 import com.lynkco.carlink.protocol.IccoaAudioPlayer
 import com.lynkco.carlink.protocol.IccoaCrypto
 import com.lynkco.carlink.protocol.IccoaProto
 import com.lynkco.carlink.protocol.IccoaSessionServer
+import com.lynkco.carlink.protocol.PhoneVendor
+import com.lynkco.carlink.protocol.ReconnectBackoff
+import com.lynkco.carlink.protocol.ScreenSizePolicy
 import com.lynkco.carlink.protocol.UibcInputClient
+import com.lynkco.carlink.protocol.VendorCompatPolicy
+import com.lynkco.carlink.protocol.VideoStarvationPolicy
 import com.lynkco.carlink.protocol.WfdStreamSink
 import com.lynkco.carlink.protocol.Wifi24gTransport
 import java.security.KeyPair
@@ -77,6 +85,15 @@ class CarLinkManager(
     private var dhcpWatchdogRunnable: Runnable? = null
     @Volatile
     private var dhcpBaselineLine: String? = null
+    private var delayedResumeBleRunnable: Runnable? = null
+    @Volatile
+    private var reconnectFailureStreak: Int = 0
+    @Volatile
+    private var starvedSessionStreak: Int = 0
+    @Volatile
+    private var sessionReachedAuth: Boolean = false
+    @Volatile
+    private var renderedAnyFrameInSession: Boolean = false
 
     // Dual independent WFD/RTSP + MediaCodec sinks
     private val primarySink: WfdStreamSink = WfdStreamSink(
@@ -113,6 +130,9 @@ class CarLinkManager(
         },
         onVideoSizeChanged = { vw, vh ->
             if (vw > 0 && vh > 0) {
+                renderedAnyFrameInSession = true
+                reconnectFailureStreak = ReconnectBackoff.resetStreak()
+                starvedSessionStreak = 0
                 decodedVideoW = vw
                 decodedVideoH = vh
                 if (!vivoDualSwapActive) {
@@ -173,6 +193,9 @@ class CarLinkManager(
         },
         onVideoSizeChanged = { vw, vh ->
             if (vw > 0 && vh > 0) {
+                renderedAnyFrameInSession = true
+                reconnectFailureStreak = ReconnectBackoff.resetStreak()
+                starvedSessionStreak = 0
                 if (vivoDualSwapActive) {
                     decodedVideoW = vw
                     decodedVideoH = vh
@@ -192,7 +215,7 @@ class CarLinkManager(
     @Volatile
     private var portConflictHint: String? = null
 
-    private val bleServer = BleDiscoveryServer(
+    private val bleServer: BleDiscoveryServer = BleDiscoveryServer(
         context = context,
         onLog = { appendLog(it) },
         onPinGenerated = { pin ->
@@ -207,16 +230,49 @@ class CarLinkManager(
             }
             FusionAppsProvider.notifyUpdated(context, connected = sessionActive, appCount = fusionApps.size)
         },
-        onPhoneBleConnected = { mac ->
-            updateState { copy(phase = LinkPhase.CONNECTING, statusDetail = "BLE 握手成功 ($mac)，等待 ${currentBandLabel()} 接入") }
+        onPhoneBleConnected = { mac, info ->
+            cancelDelayedBleResume()
+            val readyNow = wifi24g.prepareForClientRequest(
+                clientInfo = info,
+                carName = prefs.carName,
+                mode = prefs.wirelessMode,
+                preferredChannel = prefs.wifi24gChannel,
+            )
+            updateState {
+                copy(
+                    phase = LinkPhase.CONNECTING,
+                    statusDetail = if (readyNow) {
+                        "BLE 握手成功 (${info.vendor.displayName} / $mac)，等待 ${currentBandLabel()} 接入"
+                    } else {
+                        "BLE 握手成功 (${info.vendor.displayName})，正在切换匹配通道…"
+                    },
+                )
+            }
             scheduleSoftApDhcpWatchdog(mac)
+            readyNow
         },
-        wifiInfoProvider = { mfg -> wifi24g.buildBleConnectionJson(prefs.carName, mfg) },
+        wifiInfoProvider = { clientInfo -> wifi24g.buildBleConnectionJson(prefs.carName, clientInfo) },
         carNameProvider = { prefs.carName },
-        // Scheme B (verified against vivo Jovi InCar classes5.dex): always advertise ver=1.5 / 17B
-        // so both 1.x phones (Xiaomi/OPPO) and 2.0 phones (vivo) discover immediately, then
-        // auto-negotiate 2.0 dual-stream vs 1.x single-stream in AUTH_REQUEST by phoneModes.
-        protocolCompat10Provider = { true },
+        // Advertise ver=2.0 by default (when protocolCompat10=false):
+        // - vivo Jovi InCar requires BLE ver=2.0 to report full 0x1f2d (0x800 dual-stream); ver=1.5
+        //   causes vivo to self-downgrade its AuthRequest.workModes to 0x5.
+        // - Xiaomi CarWith 4.0.25+ discovers ver=2.0 and uses ble-wrap-v1 GATT encryption (handled by
+        //   BleBootstrapCrypto), then auto-negotiates 1.x single-stream in AUTH_REQUEST (no 0x800).
+        // - Legacy 1.x-only phones can toggle protocolCompat10=true in Settings to advertise ver=1.5.
+        protocolCompat10Provider = { prefs.protocolCompat10 },
+        bleLinkKeyProvider = { phoneId -> loadBleLinkKey(phoneId) },
+        onWatchdogRefresh = {
+            if (!sessionActive && state.phase == LinkPhase.CONNECTING) {
+                appendLog("BLE 30s watchdog: pairing stalled in CONNECTING -> recovering to ADVERTISING")
+                cancelSoftApDhcpWatchdog()
+                updateState {
+                    copy(
+                        phase = LinkPhase.ADVERTISING,
+                        statusDetail = "等待手机连接，配对码 $pinCode",
+                    )
+                }
+            }
+        },
     )
 
     private lateinit var sessionServer: IccoaSessionServer
@@ -235,6 +291,21 @@ class CarLinkManager(
         protocolCompat10Provider = { prefs.protocolCompat10 },
         hasPairedPhoneProvider = { loadLastPairedPin() != null },
         authKeyPair = loadOrCreateAuthKeyPair(),
+        vendorProvider = { currentPhoneVendor() },
+        externalActivityMsProvider = { maxOf(primarySink.lastMediaActivityMs, clusterSink.lastMediaActivityMs) },
+        dayOrNightModeProvider = {
+            if (isNightModeActive()) IccoaProto.DayOrNightMode.NIGHT
+            else IccoaProto.DayOrNightMode.DAY
+        },
+        onEcdhSharedSecretVerified = { authPhoneId, sharedSecret ->
+            val effectivePhoneId = authPhoneId.ifBlank { bleServer.lastClientInfo.phoneId }
+            if (effectivePhoneId.isNotBlank()) {
+                val carIdLowerHex = BleBootstrapCrypto.formatCarIdLowerHex(CarIdentityPolicy.resolveCarIdBytes(context))
+                val linkKey = BleBootstrapCrypto.deriveBleLinkKey(sharedSecret, effectivePhoneId, carIdLowerHex)
+                saveBleLinkKey(effectivePhoneId, linkKey)
+                appendLog("Exported ble-link-key-v1 for phoneId=$effectivePhoneId (carId=$carIdLowerHex)")
+            }
+        },
         audioManager = context.getSystemService(android.media.AudioManager::class.java),
         onLog = { appendLog(it) },
         onPortConflict = { port, name ->
@@ -246,8 +317,12 @@ class CarLinkManager(
         onAuthenticated = { phoneIp ->
             portConflictHint = null
             cancelSoftApDhcpWatchdog()
+            cancelDelayedBleResume()
             sessionActive = true
+            sessionReachedAuth = true
+            renderedAnyFrameInSession = false
             naviInfoSeenInSession = false
+            appendLog("Session authenticated: vendor=${currentPhoneVendor().displayName} tcpRtp=${VendorCompatPolicy.useTcpRtp(currentPhoneVendor())} ip=$phoneIp")
             if (!bleServer.lastReconnectZeroPin) {
                 saveLastPairedPin(bleServer.currentPin)
             }
@@ -669,6 +744,7 @@ class CarLinkManager(
         appendLine("clusterDisplayLabel=${state.clusterDisplayLabel} clusterDimActive=${state.clusterDimActive}")
         appendLine("navi: navigating=${state.navi.navigating} dist=${state.navi.distance}${state.navi.distanceUnit} op=${state.navi.operation} where=${state.navi.where}")
         appendLine("started=$started sessionActive=$sessionActive vivoDualSwapActive=$vivoDualSwapActive naviInfoSeenInSession=$naviInfoSeenInSession")
+        appendLine("detectedVendor=${currentPhoneVendor().displayName} tcpRtp=${VendorCompatPolicy.useTcpRtp(currentPhoneVendor())} reconnectStreak=$reconnectFailureStreak starvedStreak=$starvedSessionStreak")
         appendLine("primarySink: rtspConnected=${primarySink.isRtspConnected()} rtsp=${IccoaProto.Ports.RTSP_PRIMARY} rtp=${IccoaProto.Ports.RTP_PRIMARY} decoded=${decodedVideoW}x${decodedVideoH}")
         appendLine("clusterSink: rtspConnected=${clusterSink.isRtspConnected()} rtspPort=${activeSecondaryPort} decoded=${decodedSecondaryW}x${decodedSecondaryH}")
         appendLine("secondaryChannelRequested=$secondaryChannelRequested granted=$secondaryChannelGranted mapNeedsRecovery=$clusterMapNeedsRecovery")
@@ -712,8 +788,12 @@ class CarLinkManager(
     }
 
     fun currentBandLabel(): String {
-        val ch = if (wifi24g.channel > 0) wifi24g.channel else prefs.wifi24gChannel
-        val band = Wifi24gTransport.bandLabelForChannel(ch)
+        val ch = wifi24g.channel
+        if (wifi24g.connectType == 1 && ch <= 0) {
+            return "自动 P2P"
+        }
+        val effectiveCh = if (ch > 0) ch else prefs.wifi24gChannel
+        val band = Wifi24gTransport.bandLabelForChannel(effectiveCh)
         return if (wifi24g.connectType == 1) "$band P2P" else band
     }
 
@@ -762,8 +842,20 @@ class CarLinkManager(
         mainHandler.postDelayed(task, 5000L)
     }
 
+    private fun currentPhoneVendor(): PhoneVendor = VendorCompatPolicy.detectVendor(
+        manufacturer = bleServer.lastPhoneManufacturer,
+        model = bleServer.lastPhoneModel,
+        productName = if (::sessionServer.isInitialized) sessionServer.lastAuthProductName else "",
+    )
+
+    private fun cancelDelayedBleResume() {
+        delayedResumeBleRunnable?.let { mainHandler.removeCallbacks(it) }
+        delayedResumeBleRunnable = null
+    }
+
     private fun onWirelessTransportReady(type: Int, readySsid: String, readyCh: Int) {
         if (!started || sessionActive) return
+        bleServer.notifyPendingTransportReady()
         if (type == 1 && wifi24g.dhcpFailoverActive) {
             appendLog("DHCP failover complete -> P2P GO ready (SSID=$readySsid ch=$readyCh), restarting BLE advertise")
             updateState {
@@ -817,6 +909,7 @@ class CarLinkManager(
     fun stop() {
         if (!started) return
         cancelSoftApDhcpWatchdog()
+        cancelDelayedBleResume()
         started = false
         sessionActive = false
         stopSensorReporter()
@@ -1629,7 +1722,9 @@ class CarLinkManager(
             return
         }
         if (sessionActive) return
-        appendLog("Manual pairing refresh requested")
+        cancelDelayedBleResume()
+        reconnectFailureStreak = ReconnectBackoff.resetStreak()
+        appendLog("Manual pairing refresh requested (backoff reset)")
         ensureWirelessReady()
         bleServer.restartAdvertise(regeneratePin = true)
     }
@@ -1671,6 +1766,22 @@ class CarLinkManager(
         applySinkSurfaces()
         if (surface != null && surface.isValid && sessionActive && sessionServer.sessionCompat1x && state.phase == LinkPhase.CASTING) {
             sessionServer.sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
+        }
+    }
+
+    /**
+     * Updates center Surface pixel dimensions on layout resize without re-sending
+     * NotifyCarToForeground or recreating an already-valid MediaCodec surface.
+     */
+    fun rebindCenterSurfaceSize(surface: Surface?, width: Int, height: Int) {
+        if (surface == null || !surface.isValid || width <= 0 || height <= 0) return
+        if (ScreenSizePolicy.needsRenegotiation(width, height, centerW, centerH)) {
+            appendLog("Center surface resized: ${centerW}x$centerH -> ${width}x$height")
+            centerW = width
+            centerH = height
+            if (centerSurface === surface) {
+                applySinkSurfaces()
+            }
         }
     }
 
@@ -1883,6 +1994,10 @@ class CarLinkManager(
     }
 
     private fun onSessionEnded(reason: String) {
+        if (!sessionActive && state.phase != LinkPhase.CONNECTED && state.phase != LinkPhase.CASTING) {
+            appendLog("Session end ignored (already disconnected): $reason")
+            return
+        }
         appendLog("Session ended: $reason")
         sessionActive = false
         stopSensorReporter()
@@ -1919,10 +2034,42 @@ class CarLinkManager(
         clusterSink.resetSession()
         emptyMedia.stopSilentHold()
         clusterController?.onSessionDisconnected()
-        appendLog("Session cleanup done -> BLE advertisement resumes")
+
+        // Ported from MiAuto VideoStarvationPolicy & ReconnectBackoff:
+        // 1) Advise once after 3 consecutive authenticated sessions with 0 video frames
+        // 2) Exponentially back off BLE re-advertising (1.2s -> 2.4s -> 4.8s -> 8.0s) after
+        //    abnormal wireless drops so phone-side P2P/Wi-Fi teardown does not collide with retries
+        starvedSessionStreak = VideoStarvationPolicy.nextStreak(
+            current = starvedSessionStreak,
+            reachedHandshake = sessionReachedAuth,
+            renderedAnyFrame = renderedAnyFrameInSession,
+        )
+        val starvationAdvice = if (VideoStarvationPolicy.shouldAdvise(starvedSessionStreak)) {
+            appendLog("WARN: 连续 $starvedSessionStreak 次握手成功但未收到视频帧，建议切换 5GHz/P2P 通道或将帧率降至 30 FPS")
+            "连续多次连接后无视频流，建议在设置中切至「仅 P2P」或 30 FPS 后重试"
+        } else {
+            null
+        }
+        val wirelessFail = ReconnectBackoff.isWirelessBringupFailure(reason, renderedAnyFrameInSession)
+        reconnectFailureStreak = ReconnectBackoff.streakAfterFailure(reconnectFailureStreak, wirelessFail)
+        val resumeDelayMs = if (wirelessFail) {
+            ReconnectBackoff.nextDelayMs(true, reconnectFailureStreak)
+        } else {
+            0L
+        }
+        sessionReachedAuth = false
+        renderedAnyFrameInSession = false
+
+        appendLog("Session cleanup done -> BLE resume in ${resumeDelayMs}ms (wirelessFail=$wirelessFail streak=$reconnectFailureStreak starved=$starvedSessionStreak)")
+        val backoffDetail = if (resumeDelayMs > 0L) {
+            val sec = String.format(Locale.US, "%.1f", resumeDelayMs / 1000.0)
+            starvationAdvice ?: "$reason（${sec}s 后自动恢复广播）"
+        } else {
+            starvationAdvice ?: reason
+        }
         updateState {
             copy(
-                phase = LinkPhase.ADVERTISING,
+                phase = if (resumeDelayMs > 0L) LinkPhase.INITIALIZING else LinkPhase.ADVERTISING,
                 peerDeviceId = "",
                 progress = 0,
                 activeMapApp = false,
@@ -1931,10 +2078,22 @@ class CarLinkManager(
                 music = MusicSnapshot(),
                 phoneState = PhoneStateSnapshot(),
                 mirrorState = -1,
-                statusDetail = reason,
+                statusDetail = backoffDetail,
             )
         }
-        bleServer.resumeAfterSession()
+        cancelDelayedBleResume()
+        if (resumeDelayMs > 0L) {
+            val task = Runnable {
+                delayedResumeBleRunnable = null
+                if (started && !sessionActive) {
+                    bleServer.resumeAfterSession()
+                }
+            }
+            delayedResumeBleRunnable = task
+            mainHandler.postDelayed(task, resumeDelayMs)
+        } else {
+            bleServer.resumeAfterSession()
+        }
     }
 
     private fun buildCarConfigSpec(): IccoaProto.CarConfigSpec {
@@ -1948,17 +2107,12 @@ class CarLinkManager(
         val h = if (rawH >= 1080) rawH else 1080
         lastVideoW = w
         lastVideoH = h
-        val macStr = try {
-            android.provider.Settings.Secure.getString(context.contentResolver, "bluetooth_address")
-        } catch (_: Throwable) {
-            null
-        }.orEmpty()
-        val macParts = macStr.split(":")
-        val realMac = if (macParts.size == 6) {
-            ByteArray(6) { i -> macParts[i].toIntOrNull(16)?.toByte() ?: 0 }
-        } else {
-            byteArrayOf(0x02, 0x00, 0x00, 0x82.toByte(), 0x0A, 0x01)
-        }
+        val realMac = CarIdentityPolicy.resolveCarIdBytes(context)
+        val safeDefaultChannel = VendorCompatPolicy.selectSafeOperatingChannel(
+            preferredChannel = prefs.wifi24gChannel,
+            phoneStaChannel = bleServer.lastClientInfo.channel,
+            phoneBand = bleServer.lastClientInfo.band,
+        )
         return IccoaProto.CarConfigSpec(
             carBrMac = realMac,
             screenWidth = 1920,
@@ -1969,7 +2123,7 @@ class CarLinkManager(
             fps = prefs.fps,
             supportP2p = prefs.wirelessMode != WirelessMode.SOFTAP_ONLY,
             supportSoftAp = prefs.wirelessMode != WirelessMode.P2P_ONLY,
-            defaultChannel = prefs.wifi24gChannel,
+            defaultChannel = safeDefaultChannel,
             sdkVersion = if (sessionServer.sessionCompat1x) "v1.5.3-202312071948-d8ad20b" else "2.0.0-lynkco-820a",
             workModes = if (sessionServer.sessionCompat1x) {
                 IccoaProto.WorkModes.NORMAL_CAST
@@ -1993,6 +2147,25 @@ class CarLinkManager(
                 .putString("last_paired_pin", pin)
                 .apply()
         }
+    }
+
+    private fun loadBleLinkKey(phoneId: String): ByteArray? {
+        if (phoneId.isBlank()) return null
+        val b64 = context.getSharedPreferences("lynkco_carlink_keys", Context.MODE_PRIVATE)
+            .getString("ble_link_key_$phoneId", null) ?: return null
+        return try {
+            Base64.decode(b64, Base64.NO_WRAP).takeIf { it.size == 32 }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun saveBleLinkKey(phoneId: String, key: ByteArray) {
+        if (phoneId.isBlank() || key.size != 32) return
+        context.getSharedPreferences("lynkco_carlink_keys", Context.MODE_PRIVATE)
+            .edit()
+            .putString("ble_link_key_$phoneId", Base64.encodeToString(key, Base64.NO_WRAP))
+            .apply()
     }
 
     private fun loadOrCreateAuthKeyPair(): KeyPair {
@@ -2060,11 +2233,8 @@ class CarLinkManager(
             manufacturer: String,
             model: String,
             productName: String = "",
-        ): Boolean {
-            val combined = "$manufacturer $model $productName"
-            return combined.contains("Xiaomi", ignoreCase = true) ||
-                combined.contains("Redmi", ignoreCase = true) ||
-                combined.contains("POCO", ignoreCase = true)
-        }
+        ): Boolean = VendorCompatPolicy.useTcpRtp(
+            VendorCompatPolicy.detectVendor(manufacturer, model, productName),
+        )
     }
 }

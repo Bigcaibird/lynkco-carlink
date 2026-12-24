@@ -429,6 +429,8 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
         btnExportDiag = findViewById(R.id.btnExportDiag)
         btnClearLogs = findViewById(R.id.btnClearLogs)
         btnTestNavi = findViewById(R.id.btnTestNavi)
+        findViewById<TextView>(R.id.tvSettingsVersionFooter)?.text =
+            "Lynk&Co 820A · v${com.lynkco.carlink.BuildConfig.VERSION_NAME}"
     }
 
     private fun initControlValues() {

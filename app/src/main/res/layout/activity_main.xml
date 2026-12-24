@@ -611,11 +611,12 @@
                     android:layout_weight="1" />
 
                 <TextView
+                    android:id="@+id/tvSettingsVersionFooter"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:paddingStart="8dp"
                     android:paddingEnd="8dp"
-                    android:text="Lynk&amp;Co 820A · v0.1.2"
+                    android:text="Lynk&amp;Co 820A"
                     android:textColor="@color/oem_text_hint"
                     android:textSize="11sp" />
             </LinearLayout>

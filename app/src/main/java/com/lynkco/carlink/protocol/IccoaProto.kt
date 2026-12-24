@@ -143,8 +143,9 @@ object IccoaProto {
         const val NORMAL_CAST = 1
         const val APP_FULLSCREEN_CAST = 4
         const val APP_WINDOW_CAST = 8
-        const val FUSION_DESKTOP_2_0_A = 256     // 0x100: ICCOA 2.0 Fusion Desktop
-        const val FUSION_DESKTOP_2_0_B = 512     // 0x200: ICCOA 2.0 Fusion Desktop
+        const val FUSION_DESKTOP_2_0_A = 256     // 0x100: ICCOA 2.0 Fusion Desktop / Mirror Window
+        const val FUSION_DESKTOP_2_0_B = 512     // 0x200: ICCOA 2.0 Fusion Desktop / Simple Launcher Window
+        const val SHARE_NETWORK = 1024           // 0x400: ShareNetwork (verified in CarWith 4.0.25 CarAuthClient)
         const val MULTI_SCREEN_FUSION_2_0 = 2048 // 0x800: unlocks StartNewCastChannel (7246/15560)
         // 0xB0D = NORMAL_CAST | APP_FULLSCREEN_CAST | APP_WINDOW_CAST | FUSION_DESKTOP_2_0 | MULTI_SCREEN_FUSION_2_0
         const val LYNKCO_DUAL_STREAM_DEFAULT =
@@ -253,6 +254,7 @@ object IccoaProto {
         val userConfirmed: Boolean = false,
         val productName: String = "",
         val workModes: Int = 0,
+        val phoneId: String = "",
     )
 
     fun decodeAuthRequest(bytes: ByteArray): AuthRequestMsg {
@@ -262,6 +264,7 @@ object IccoaProto {
         var agPk = ByteArray(0)
         var agSig = ByteArray(0)
         var na = ByteArray(0)
+        var phoneId = ""
         var confirmed = false
         var name = ""
         var modes = 0
@@ -273,12 +276,13 @@ object IccoaProto {
                 4 -> agPk = f.bytes
                 5 -> agSig = f.bytes
                 6 -> na = f.bytes
+                7 -> phoneId = f.bytes.toString(Charsets.UTF_8).trim()
                 9 -> confirmed = f.varint != 0L
                 10 -> modes = f.varint.toInt()
                 8, 11 -> if (name.isEmpty()) name = f.bytes.toString(Charsets.UTF_8)
             }
         }
-        return AuthRequestMsg(ver, authPk, hmac, agPk, agSig, na, confirmed, name, modes)
+        return AuthRequestMsg(ver, authPk, hmac, agPk, agSig, na, confirmed, name, modes, phoneId)
     }
 
     fun encodeAuthResponse(
@@ -290,8 +294,8 @@ object IccoaProto {
         randomNb: ByteArray,
         resultCode: Int = 0,
         workModes: Int = WorkModes.LYNKCO_DUAL_STREAM_DEFAULT,
-        dayOrNightMode: Int = 2,
-        screenInfo: String = "1920_1080_240_1920_1080",
+        dayOrNightMode: Int = DayOrNightMode.DAY,
+        screenInfo: String = "1920_1080_240",
     ): ByteArray {
         return ProtoWire.Writer().apply {
             writeInt32Force(1, version)

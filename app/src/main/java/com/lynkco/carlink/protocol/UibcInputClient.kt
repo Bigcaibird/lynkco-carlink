@@ -30,6 +30,15 @@ class UibcInputClient(private val onLog: (String) -> Unit) {
     private var lastMoveTxMs: Long = 0L
 
     fun connect(phoneIp: String, port: Int = IccoaProto.Ports.UIBC) {
+        // Xiaomi CarWith 4.0.25 UibcChannel (u.java:162) treats any EOF on TCP 4321 as
+        // HEARTBEAT_TIMEOUT and tears down the entire session. Avoid closing an already
+        // healthy socket to the same peer when connect() is called redundantly.
+        val existing = socket
+        if (existing != null && !existing.isClosed && existing.isConnected && out != null &&
+            lastPhoneIp == phoneIp && lastPort == port
+        ) {
+            return
+        }
         lastPhoneIp = phoneIp
         lastPort = port
         val now = System.currentTimeMillis()
@@ -48,6 +57,8 @@ class UibcInputClient(private val onLog: (String) -> Unit) {
                         val s = Socket()
                         s.connect(InetSocketAddress(phoneIp, port), 2000)
                         s.tcpNoDelay = true
+                        s.keepAlive = true
+                        try { s.setSoLinger(true, 0) } catch (_: Throwable) {}
                         socket = s
                         out = DataOutputStream(s.getOutputStream())
                         txCount.set(0)
@@ -63,6 +74,26 @@ class UibcInputClient(private val onLog: (String) -> Unit) {
                 }
             } finally {
                 connecting.set(false)
+            }
+        }
+    }
+
+    /**
+     * Sends a UIBC key event over TCP 4321 matching Xiaomi CarWith 4.0.25 `UibcChannel.B()`
+     * (`u.java:244-246`): `{"type":0,"action":<0|1>,"keycode":<code>,"metaState":<meta>}`.
+     */
+    fun sendKeyEvent(action: Int, keyCode: Int, metaState: Int = 0) {
+        if (out == null) return
+        val payload = buildKeyEventJson(action, keyCode, metaState).toByteArray(Charsets.UTF_8)
+        executor.execute {
+            try {
+                out?.write(payload)
+                out?.flush()
+            } catch (t: Throwable) {
+                onLog("UIBC key TX err: ${t.message} -> reconnecting")
+                closeInternal()
+                val ip = lastPhoneIp
+                if (ip.isNotEmpty()) connect(ip, lastPort)
             }
         }
     }
@@ -140,6 +171,17 @@ class UibcInputClient(private val onLog: (String) -> Unit) {
     }
 
     companion object {
+        // Custom UIBC keycodes verified from Xiaomi CarWith 4.0.25 UibcChannel (u.java:436-475)
+        const val KEY_BACK = 4
+        const val KEY_CALL_ANSWER = 5
+        const val KEY_CALL_HANGUP = 6
+        const val KEY_CARWITH_HOME = 8103
+        const val KEY_CARWITH_MAP = 8105
+        const val KEY_CARWITH_MEDIA = 8106
+
+        internal fun buildKeyEventJson(action: Int, keyCode: Int, metaState: Int = 0): String =
+            "{\"type\":0,\"action\":$action,\"keycode\":$keyCode,\"metaState\":$metaState}"
+
         /**
          * Maps normalized upright touch coordinates (u, v in [0, 1]) on the rotated TextureView
          * back into the raw phone video buffer coordinates (srcW x srcH).

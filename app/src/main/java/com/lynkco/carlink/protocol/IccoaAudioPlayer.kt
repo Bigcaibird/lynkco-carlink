@@ -8,6 +8,7 @@ import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.SystemClock
 import java.io.DataInputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -29,6 +30,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class IccoaAudioPlayer(
     private val audioManager: AudioManager? = null,
+    private val vendorProvider: () -> PhoneVendor = { PhoneVendor.GENERIC },
     private val onLog: (String) -> Unit,
 ) {
 
@@ -104,6 +106,8 @@ class IccoaAudioPlayer(
         @Volatile
         private var lastFocusAttemptMs: Long = 0L
         @Volatile
+        private var lastFocusLossMs: Long = 0L
+        @Volatile
         private var lastFrameAtMs: Long = 0L
         private var idleAbandonFuture: ScheduledFuture<*>? = null
 
@@ -145,11 +149,16 @@ class IccoaAudioPlayer(
             val am = audioManager ?: return
             if (explicitStart) {
                 focusLostPermanently = false
+                lastFocusLossMs = 0L
             }
             if (hasFocus) return
             if (!explicitStart && focusLostPermanently) return
-            val now = System.currentTimeMillis()
-            if (!explicitStart && now - lastFocusAttemptMs < FOCUS_RETRY_COOLDOWN_MS) return
+            val now = SystemClock.elapsedRealtime()
+            val lossCooldownMs = VendorCompatPolicy.audioFocusLossIgnoreMs(vendorProvider())
+            if (!explicitStart && lastFocusLossMs > 0L && now - lastFocusLossMs < lossCooldownMs) {
+                return
+            }
+            if (!explicitStart && lastFocusAttemptMs > 0L && now - lastFocusAttemptMs < FOCUS_RETRY_COOLDOWN_MS) return
             lastFocusAttemptMs = now
             val attrs = buildAudioAttributes()
             val gain = focusGainType()
@@ -161,15 +170,19 @@ class IccoaAudioPlayer(
                         AudioManager.AUDIOFOCUS_GAIN -> {
                             hasFocus = true
                             focusLostPermanently = false
+                            lastFocusLossMs = 0L
                         }
                         AudioManager.AUDIOFOCUS_LOSS -> {
                             hasFocus = false
                             focusLostPermanently = true
+                            lastFocusLossMs = SystemClock.elapsedRealtime()
                             onLog("AUDIO[type=$audioType] AudioFocus lost permanently (change=$change)")
                         }
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                             hasFocus = false
-                            lastFocusAttemptMs = System.currentTimeMillis()
+                            val ts = SystemClock.elapsedRealtime()
+                            lastFocusAttemptMs = ts
+                            lastFocusLossMs = ts
                             onLog("AUDIO[type=$audioType] AudioFocus lost transiently (change=$change)")
                         }
                     }
@@ -179,6 +192,9 @@ class IccoaAudioPlayer(
             try {
                 val res = am.requestAudioFocus(req)
                 hasFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+                if (hasFocus) {
+                    lastFocusLossMs = 0L
+                }
                 onLog("AUDIO[type=$audioType] requestAudioFocus(gain=$gain, usage=${attrs.usage}) -> $res")
             } catch (t: Throwable) {
                 onLog("AUDIO[type=$audioType] requestAudioFocus err: ${t.message}")
@@ -188,6 +204,7 @@ class IccoaAudioPlayer(
         private fun abandonAudioFocusLocked() {
             idleAbandonFuture?.cancel(false)
             idleAbandonFuture = null
+            lastFocusLossMs = 0L
             val req = focusRequest ?: return
             val am = audioManager ?: return
             try {
@@ -265,6 +282,11 @@ class IccoaAudioPlayer(
                     releaseLocked()
                 }
                 ensureAudioFocusLocked()
+                // Match official AudioPlayerMgr: drop audio frames while head-unit focus is lost
+                // (e.g. during OPPO's 4000ms focus-loss cooldown or permanent focus loss).
+                if (audioManager != null && !hasFocus) {
+                    return
+                }
                 ensureReadyLocked()
                 if (mimeType == MIME_AAC) {
                     decodeAacAndPlayLocked(data)
@@ -458,6 +480,9 @@ class IccoaAudioPlayer(
     private val streams = ConcurrentHashMap<Int, StreamPlayer>()
     private var socket: Socket? = null
     private val rxFrames = AtomicLong(0)
+    @Volatile
+    var lastAudioRxMs: Long = 0L
+        private set
 
     fun configure(
         audioType: Int,
@@ -528,6 +553,7 @@ class IccoaAudioPlayer(
                     frame.payload
                 }
                 if (audioBytes.isEmpty()) continue
+                lastAudioRxMs = System.currentTimeMillis()
                 val audioType = frame.methodIndex
                 val n = rxFrames.incrementAndGet()
                 if (n == 1L || n % 250L == 0L) {

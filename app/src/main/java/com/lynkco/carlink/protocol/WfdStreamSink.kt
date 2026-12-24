@@ -109,6 +109,9 @@ class WfdStreamSink(
     private var streamStarted: Boolean = false
     private var pesHeaderRemaining: Int = 0
     private var audioPesHeaderRemaining: Int = 0
+    @Volatile
+    var lastMediaActivityMs: Long = 0L
+        private set
     private var lastVideoPacketMs: Long = 0L
     @Volatile
     private var waitingForIdr: Boolean = true
@@ -196,6 +199,7 @@ class WfdStreamSink(
             pesHeaderRemaining = 0
             audioPesHeaderRemaining = 0
             lastVideoPacketMs = 0L
+            lastMediaActivityMs = 0L
             waitingForIdr = true
             waitingForIdrSinceMs = 0L
             pFramesSkippedWaitingForIdr = 0
@@ -357,6 +361,7 @@ class WfdStreamSink(
             }
             while (running.get() && !socket.isClosed) {
                 val reqLine = reader.readLine() ?: break
+                lastMediaActivityMs = System.currentTimeMillis()
                 if (reqLine.isBlank()) continue
                 val headers = HashMap<String, String>()
                 var line = reader.readLine()
@@ -378,7 +383,7 @@ class WfdStreamSink(
                     }
                 }
                 val body = String(bodyChars)
-                onLog("RTSP[ch=$channelId] RX: $reqLine | body=${body.replace("\r\n", "; ").take(120)}")
+                onLog("RTSP[ch=$channelId] RX: $reqLine | body=${body.replace("\r\n", "; ").take(512)}")
 
                 // Response from phone to our M2/M6/M7/IDR requests
                 if (reqLine.startsWith("RTSP/1.0")) {
@@ -480,8 +485,10 @@ class WfdStreamSink(
             "GET_PARAMETER" -> {
                 val respBody = buildString {
                     if (body.contains("wfd_video_formats")) {
-                        // Native=07, H.264 High/Main, CEA mask 0x000000A0 (1080p30 | 720p30) — verified Vivo compatible
-                        append("wfd_video_formats: 07 00 02 04 000000A0 00000000 00000000 00 0000 0000 00 none none\r\n")
+                        // Native=07, H.264 High/Main; CEA mask includes 1080p60 (bit 8 = 0x100) when 60fps enabled
+                        // alongside 1080p30 (0x80) and 720p30 (0x20) — compatible with both CarWith 4.0.25 & vivo
+                        val ceaMask = if (primaryFpsProvider() >= 60) "000001A0" else "000000A0"
+                        append("wfd_video_formats: 07 00 02 04 $ceaMask 00000000 00000000 00 0000 0000 00 none none\r\n")
                     }
                     if (body.contains("wfd_audio_codecs")) {
                         append("wfd_audio_codecs: LPCM 00000003 00\r\n")
@@ -491,12 +498,15 @@ class WfdStreamSink(
                         append("wfd_client_rtp_ports: RTP/AVP/$proto;unicast $rtpPort 0 mode=play\r\n")
                     }
                     if (body.contains("wfd_uibc_capability")) {
-                        append("wfd_uibc_capability: input_category_list=GENERIC;generic_cap_list=SingleTouch,MultiTouch,Keyboard;port=${IccoaProto.Ports.UIBC}\r\n")
+                        append("wfd_uibc_capability: input_category_list=GENERIC;generic_cap_list=Keyboard, Mouse, SingleTouch, MultiTouch;hidc_cap_list=none;port=${IccoaProto.Ports.UIBC}\r\n")
+                    }
+                    if (body.contains("wfd_standby_resume_capability")) {
+                        append("wfd_standby_resume_capability: supported\r\n")
                     }
                     val includeFusion = fusionSupportedProvider() ||
                         body.contains("wfd_car_display_mode") ||
                         body.contains("iccoa_support_fusion")
-                    if (includeFusion) {
+                    if (includeFusion || channelId == 1) {
                         val isClusterLowBw = channelId == 2 && lowBandwidthClusterProvider()
                         val dispW = if (isClusterLowBw) 1280 else if (channelId == 1 || width >= 1600) 1920 else width.coerceAtLeast(1280)
                         val dispH = if (isClusterLowBw) 480 else if (channelId == 1 || width >= 1600) 1080 else height.coerceAtLeast(480)
@@ -504,6 +514,8 @@ class WfdStreamSink(
                         // setting on ch=2 as well to keep high-speed 3D navigation smooth.
                         val dispFps = primaryFpsProvider().coerceIn(30, 60)
                         append("wfd_car_display_mode: mode=0;display=$dispW:$dispH;dpi=${displayDpiProvider()};fps=$dispFps\r\n")
+                    }
+                    if (includeFusion) {
                         append("iccoa_support_fusion: supported\r\n")
                     }
                 }
@@ -669,6 +681,7 @@ class WfdStreamSink(
             }
             return
         }
+        lastMediaActivityMs = System.currentTimeMillis()
         if (pktCount == 1L || pktCount % 300L == 0L) {
             onLog("WFD Sink[ch=$channelId] RTP($mode) rx #$pktCount (len=$len, pt=${rtp.payloadType}, seq=${rtp.sequenceNumber})")
         }

@@ -66,8 +66,20 @@ class Wifi24gTransport(
     @Volatile
     private var p2pGen: Int = 0
     @Volatile
+    private var softApGen: Int = 0
+    @Volatile
+    private var legacyP2pChannelRestricted: Boolean = false
+    @Volatile
     var dhcpFailoverActive: Boolean = false
         private set
+    @Volatile
+    private var lastKnownP2pBssid: String? = null
+    @Volatile
+    private var lastClientStaChannel: Int = 0
+    @Volatile
+    private var lastClientBand: Int = 1
+    @Volatile
+    private var lastClientNeedsDirectPrefix: Boolean = false
 
     fun ensureTransportReady(
         carName: String,
@@ -84,6 +96,110 @@ class Wifi24gTransport(
         }
     }
 
+    /**
+     * Dynamic transport negotiation matching ShareLinkService.createWifiConnection(expectConnectType):
+     * - Returns `true` when the currently active transport already matches what this phone needs
+     *   (so BLE can push ServerConnectionInfo immediately with zero delay).
+     * - Returns `false` when we need to switch SoftAP <-> P2P first (BLE will hold ServerConnectionInfo
+     *   and push once `onTransportReady` fires).
+     */
+    @Synchronized
+    fun prepareForClientRequest(
+        clientInfo: BleClientInfo,
+        carName: String,
+        mode: com.lynkco.carlink.config.WirelessMode,
+        preferredChannel: Int,
+    ): Boolean {
+        lastClientStaChannel = clientInfo.channel
+        lastClientBand = clientInfo.band
+        lastClientNeedsDirectPrefix = clientInfo.requiresDirectIccoaSsidPrefix
+
+        val targetWireType = VendorCompatPolicy.negotiateConnectType(
+            wirelessMode = mode,
+            expectConnectType = clientInfo.expectConnectType,
+            currentConnectType = connectType,
+            dhcpFailoverActive = dhcpFailoverActive,
+        )
+        val safeChannel = VendorCompatPolicy.selectSafeOperatingChannel(
+            preferredChannel = preferredChannel,
+            phoneStaChannel = clientInfo.channel,
+            phoneBand = clientInfo.band,
+        )
+        onLog(
+            "prepareForClientRequest: vendor=${clientInfo.vendor.displayName} expectType=${clientInfo.expectConnectType} " +
+                "mode=$mode currentType=$connectType ready=$transportReady -> targetWireType=$targetWireType safeCh=$safeChannel",
+        )
+        if (targetWireType == WIRE_TYPE_P2P) {
+            if (connectType == 1 && transportReady) return true
+            switchToP2pGroup(preferredChannel = safeChannel, dueToDhcpExhaustion = dhcpFailoverActive)
+            return false
+        }
+        // Target is SoftAP (1002)
+        if (connectType == 2 && transportReady) {
+            refreshRunningSoftApConfig(preferredChannel)
+            return true
+        }
+        if (connectType == 1 && transportReady && mode == com.lynkco.carlink.config.WirelessMode.SOFTAP_AND_P2P && dhcpFailoverActive) {
+            // Stay on P2P when DHCP 13-IP failover is active
+            return true
+        }
+        // Switching P2P (connectType == 1) -> SoftAP (1002): must tear down P2P group and
+        // clear transportReady BEFORE attachExistingSoftAp(), matching ShareLinkService.createWifiConnection.
+        if (connectType == 1) {
+            transportReady = false
+            p2pStarting = false
+            p2pGen++
+            val apGen = ++softApGen
+            tetheringStarting = false
+            clearP2pOperatingChannelIfRestricted()
+            removeP2pGroupThenStartSoftAp(
+                carName = carName,
+                preferredChannel = safeChannel,
+                allowP2pFallback = (mode == com.lynkco.carlink.config.WirelessMode.SOFTAP_AND_P2P),
+                apGen = apGen,
+            )
+            return false
+        }
+        val ok = attachExistingSoftAp(carName, safeChannel, allowP2pFallback = (mode == com.lynkco.carlink.config.WirelessMode.SOFTAP_AND_P2P))
+        return ok && transportReady
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun removeP2pGroupThenStartSoftAp(
+        carName: String,
+        preferredChannel: Int,
+        allowP2pFallback: Boolean,
+        apGen: Int,
+    ) {
+        val mgr = p2pManager
+        val ch = p2pChannel
+        val startSoftAp = {
+            if (apGen == softApGen) {
+                attachExistingSoftAp(carName, preferredChannel, allowP2pFallback = allowP2pFallback)
+            }
+        }
+        if (mgr == null || ch == null) {
+            startSoftAp()
+            return
+        }
+        onLog("Switching P2P -> SoftAP: removing active P2P group before starting SoftAP")
+        try {
+            mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    onLog("P2P removeGroup ok -> starting SoftAP")
+                    mainHandler.postDelayed({ startSoftAp() }, 250L)
+                }
+
+                override fun onFailure(reason: Int) {
+                    onLog("P2P removeGroup reason=$reason -> starting SoftAP anyway")
+                    mainHandler.postDelayed({ startSoftAp() }, 250L)
+                }
+            })
+        } catch (_: Throwable) {
+            startSoftAp()
+        }
+    }
+
     @Synchronized
     fun reconfigure(
         carName: String,
@@ -91,10 +207,25 @@ class Wifi24gTransport(
         preferredChannel: Int,
     ): Boolean {
         onLog("reconfigure(mode=$mode, name=$carName, preferredChannel=$preferredChannel)")
+        val wasP2p = (connectType == 1)
         transportReady = false
         p2pStarting = false
+        tetheringStarting = false
         p2pGen++
+        val apGen = ++softApGen
         dhcpFailoverActive = false
+        if (mode != com.lynkco.carlink.config.WirelessMode.P2P_ONLY) {
+            clearP2pOperatingChannelIfRestricted()
+            if (wasP2p) {
+                removeP2pGroupThenStartSoftAp(
+                    carName = carName,
+                    preferredChannel = preferredChannel,
+                    allowP2pFallback = (mode == com.lynkco.carlink.config.WirelessMode.SOFTAP_AND_P2P),
+                    apGen = apGen,
+                )
+                return false
+            }
+        }
         return setupTransport(carName, mode, preferredChannel)
     }
 
@@ -346,9 +477,10 @@ class Wifi24gTransport(
                 String::class.java,
             )
             tetheringStarting = true
+            val apGen = softApGen
             onLog("recreateSystemSoftAp: stopping open SoftAP via stopTethering")
             stopTethering.invoke(service, 0, context.packageName)
-            pollSoftApStoppedThenStart(wifiManager, carName, preferredChannel, allowP2pFallback, attempt = 0)
+            pollSoftApStoppedThenStart(wifiManager, carName, preferredChannel, allowP2pFallback, attempt = 0, apGen = apGen)
             true
         } catch (t: Throwable) {
             tetheringStarting = false
@@ -364,7 +496,9 @@ class Wifi24gTransport(
         preferredChannel: Int,
         allowP2pFallback: Boolean,
         attempt: Int,
+        apGen: Int,
     ) {
+        if (apGen != softApGen) return
         val apState = try {
             (WifiManager::class.java.getMethod("getWifiApState").invoke(wifiManager) as? Int) ?: -1
         } catch (_: Throwable) {
@@ -377,7 +511,7 @@ class Wifi24gTransport(
             return
         }
         mainHandler.postDelayed({
-            pollSoftApStoppedThenStart(wifiManager, carName, preferredChannel, allowP2pFallback, attempt + 1)
+            pollSoftApStoppedThenStart(wifiManager, carName, preferredChannel, allowP2pFallback, attempt + 1, apGen)
         }, 350L)
     }
 
@@ -419,15 +553,22 @@ class Wifi24gTransport(
             }
             val cfgSsid = existingCfg?.SSID?.trim()?.removeSurrounding("\"").orEmpty()
             val cfgPsk = existingCfg?.preSharedKey?.trim()?.removeSurrounding("\"").orEmpty()
-            val targetSsid = if (cfgSsid.toByteArray(Charsets.UTF_8).size in 9..32) {
+            val canReuseCfgSsid = cfgSsid.toByteArray(Charsets.UTF_8).size in 9..32 &&
+                (!lastClientNeedsDirectPrefix || cfgSsid.startsWith("DIRECT-ICCOA-"))
+            val targetSsid = if (canReuseCfgSsid) {
                 cfgSsid
             } else {
                 val suffix = carName.replace(Regex("[^A-Za-z0-9]"), "").take(10).ifEmpty { "LynkCo" }
                 "DIRECT-ICCOA-$suffix"
             }
             val targetPsk = if (cfgPsk.length >= 8) cfgPsk else passphrase
-            val targetBand = if (preferredChannel > 14) 1 else 0
-            val targetChannel = if (preferredChannel in 1..14 || preferredChannel >= 36) preferredChannel else 6
+            val safeChannel = VendorCompatPolicy.selectSafeOperatingChannel(
+                preferredChannel = preferredChannel,
+                phoneStaChannel = lastClientStaChannel,
+                phoneBand = lastClientBand,
+            )
+            val targetBand = if (safeChannel > 14) 1 else 0
+            val targetChannel = safeChannel
 
             val apCfg = WifiConfiguration().apply {
                 SSID = targetSsid
@@ -462,6 +603,7 @@ class Wifi24gTransport(
                 String::class.java,
             )
             tetheringStarting = true
+            val apGen = softApGen
             onLog("Starting system SoftAP via startTethering: SSID=$targetSsid band=${if (targetBand == 1) "5G" else "2.4G"} ch=$targetChannel")
             val receiver = object : android.os.ResultReceiver(mainHandler) {
                 override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
@@ -469,7 +611,7 @@ class Wifi24gTransport(
                 }
             }
             startTethering.invoke(service, 0, receiver, true, context.packageName)
-            pollSystemSoftApReady(wifiManager, targetSsid, targetPsk, targetChannel, allowP2pFallback, attempt = 0)
+            pollSystemSoftApReady(wifiManager, targetSsid, targetPsk, targetChannel, allowP2pFallback, attempt = 0, apGen = apGen)
             true
         } catch (t: Throwable) {
             tetheringStarting = false
@@ -486,7 +628,9 @@ class Wifi24gTransport(
         preferredChannel: Int,
         allowP2pFallback: Boolean,
         attempt: Int,
+        apGen: Int,
     ) {
+        if (apGen != softApGen) return
         val apState = try {
             (WifiManager::class.java.getMethod("getWifiApState").invoke(wifiManager) as? Int) ?: -1
         } catch (_: Throwable) {
@@ -508,7 +652,7 @@ class Wifi24gTransport(
         }
         if (attempt < 10) {
             mainHandler.postDelayed({
-                pollSystemSoftApReady(wifiManager, fallbackSsid, fallbackPsk, preferredChannel, allowP2pFallback, attempt + 1)
+                pollSystemSoftApReady(wifiManager, fallbackSsid, fallbackPsk, preferredChannel, allowP2pFallback, attempt + 1, apGen)
             }, 400L)
         } else {
             tetheringStarting = false
@@ -529,11 +673,17 @@ class Wifi24gTransport(
             return true
         }
         localOnlyHotspotStarting = true
+        val apGen = softApGen
         return try {
             onLog("Existing SoftAP unavailable -> starting LocalOnlyHotspot")
             val callback = object : WifiManager.LocalOnlyHotspotCallback() {
                 override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
                     localOnlyHotspotStarting = false
+                    if (apGen != softApGen) {
+                        onLog("LocalOnlyHotspot started after mode switch -> closing stale reservation")
+                        try { reservation.close() } catch (_: Throwable) {}
+                        return
+                    }
                     localOnlyHotspotReservation = reservation
                     var cfgSsid: String? = null
                     var cfgPsk: String? = null
@@ -578,6 +728,7 @@ class Wifi24gTransport(
                     connectType = 2
                     transportReady = true
                     onLog("LocalOnlyHotspot started: SSID=$ssid psk=${passphrase.take(2)}*** bssid=${localOnlyHotspotBssid ?: "wildcard"} ch=$channel freq=${channelToFreq(channel)}")
+                    onTransportReady?.invoke(connectType, ssid, channel)
                 }
 
                 override fun onStopped() {
@@ -585,14 +736,14 @@ class Wifi24gTransport(
                     localOnlyHotspotStarting = false
                     localOnlyHotspotReservation = null
                     localOnlyHotspotBssid = null
-                    transportReady = false
+                    if (connectType == 2) transportReady = false
                 }
 
                 override fun onFailed(reason: Int) {
                     onLog("LocalOnlyHotspot failed reason=$reason")
                     localOnlyHotspotStarting = false
                     localOnlyHotspotReservation = null
-                    if (allowP2pFallback && !transportReady) {
+                    if (apGen == softApGen && allowP2pFallback && !transportReady) {
                         onLog("LocalOnlyHotspot failed -> falling back to Wi-Fi P2P GO")
                         startWifiP2pGroup(preferredChannel = preferredChannel)
                     }
@@ -611,8 +762,11 @@ class Wifi24gTransport(
     @Synchronized
     fun release() {
         clearLocalOnlyHotspotState()
+        clearP2pOperatingChannelIfRestricted()
         p2pStarting = false
+        tetheringStarting = false
         p2pGen++
+        softApGen++
         dhcpFailoverActive = false
         transportReady = false
     }
@@ -632,6 +786,8 @@ class Wifi24gTransport(
             onLog("switchToP2pGroup: already running on P2P GO (ssid=$ssid ch=$channel)")
             return
         }
+        softApGen++
+        tetheringStarting = false
         dhcpFailoverActive = dueToDhcpExhaustion
         transportReady = false
         startWifiP2pGroup(preferredChannel = preferredChannel, retryCount = 0)
@@ -781,16 +937,29 @@ class Wifi24gTransport(
             onLog("Wi-Fi P2P requestGroupInfo (preferredCh=$preferredChannel retry=$retryCount)")
             mgr.requestGroupInfo(ch) { existing ->
                 if (gen != p2pGen) return@requestGroupInfo
+                val targetCh = VendorCompatPolicy.selectSafeOperatingChannel(
+                    preferredChannel = preferredChannel,
+                    phoneStaChannel = lastClientStaChannel,
+                    phoneBand = lastClientBand,
+                )
                 if (existing != null && existing.isGroupOwner && !existing.networkName.isNullOrEmpty()) {
                     onLog("Wi-Fi P2P existing group found: ssid=${existing.networkName} owner=true")
-                    applyP2pGroup(existing)
+                    applyP2pGroup(existing, requestedChannel = targetCh, unrestrictedFallback = !legacyP2pChannelRestricted)
                 } else {
                     onLog("Wi-Fi P2P no existing owned group (existing=${existing != null}) -> createGroup")
+                    val isUnrestrictedAttempt = (retryCount > 0)
                     val createListener = object : WifiP2pManager.ActionListener {
                         override fun onSuccess() {
                             if (gen != p2pGen) return
                             onLog("Wi-Fi P2P createGroup() success, querying group info…")
-                            pollGroupInfo(mgr, ch, attempt = 0, gen = gen)
+                            pollGroupInfo(
+                                mgr = mgr,
+                                ch = ch,
+                                attempt = 0,
+                                gen = gen,
+                                requestedChannel = targetCh,
+                                unrestrictedFallback = isUnrestrictedAttempt,
+                            )
                         }
 
                         override fun onFailure(reason: Int) {
@@ -800,7 +969,7 @@ class Wifi24gTransport(
                                 if (gen == p2pGen) {
                                     onLog("Wi-Fi P2P onFailure group check: grp=${grp != null} owner=${grp?.isGroupOwner} ssid=${grp?.networkName}")
                                     if (grp != null && grp.isGroupOwner && !grp.networkName.isNullOrEmpty()) {
-                                        applyP2pGroup(grp)
+                                        applyP2pGroup(grp, requestedChannel = targetCh, unrestrictedFallback = isUnrestrictedAttempt)
                                     } else if (retryCount < 4) {
                                         if (reason == WifiP2pManager.BUSY) {
                                             try {
@@ -815,9 +984,23 @@ class Wifi24gTransport(
                             }
                         }
                     }
-                    val targetCh = if (preferredChannel >= 36) preferredChannel else 149
-                    if (android.os.Build.VERSION.SDK_INT < 29 && trySetP2pChannel(mgr, ch, targetCh, createListener)) {
-                        return@requestGroupInfo
+                    if (android.os.Build.VERSION.SDK_INT < 29) {
+                        if (retryCount == 0) {
+                            if (trySetP2pChannel(mgr, ch, targetCh, createListener)) {
+                                return@requestGroupInfo
+                            }
+                        } else if (legacyP2pChannelRestricted) {
+                            // Ported from MiAuto WifiDirectManager (legacyChannelFallbackUsed):
+                            // If createGroup failed with a forced 5GHz channel on pre-Q, clear the
+                            // supplicant channel restriction (0, 0) and chain createGroup inside its callback.
+                            onLog("Wi-Fi P2P retry #$retryCount: clearing forced channel restriction (0, 0) and retrying createGroup unrestricted")
+                            clearP2pOperatingChannelIfRestricted {
+                                if (gen == p2pGen) {
+                                    mgr.createGroup(ch, createListener)
+                                }
+                            }
+                            return@requestGroupInfo
+                        }
                     }
                     mgr.createGroup(ch, createListener)
                 }
@@ -845,6 +1028,7 @@ class Wifi24gTransport(
             )
             val chanListener = object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
+                    legacyP2pChannelRestricted = true
                     onLog("Wi-Fi P2P setWifiP2pChannels(0, $operatingChannel) ok -> createGroup")
                     mgr.createGroup(ch, createListener)
                 }
@@ -858,6 +1042,60 @@ class Wifi24gTransport(
             true
         } catch (_: Throwable) {
             false
+        }
+    }
+
+    /**
+     * Ported from MiAuto `WifiP2pChannelCompat.clearOperatingChannel()`:
+     * `setWifiP2pChannels` state lives in wpa_supplicant and outlives our process; clear it on
+     * teardown/mode switch so the radio is never left pinned to a single frequency.
+     */
+    private fun clearP2pOperatingChannelIfRestricted(onDone: (() -> Unit)? = null) {
+        if (!legacyP2pChannelRestricted) {
+            onDone?.invoke()
+            return
+        }
+        legacyP2pChannelRestricted = false
+        val mgr = p2pManager
+        val ch = p2pChannel
+        if (mgr == null || ch == null) {
+            onDone?.invoke()
+            return
+        }
+        try {
+            val setCh = WifiP2pManager::class.java.getDeclaredMethod(
+                "setWifiP2pChannels",
+                WifiP2pManager.Channel::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                WifiP2pManager.ActionListener::class.java,
+            )
+            var answered = false
+            val listener = if (onDone != null) {
+                object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        if (answered) return
+                        answered = true
+                        onLog("Wi-Fi P2P cleared supplicant operating-channel restriction (0, 0)")
+                        onDone()
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        if (answered) return
+                        answered = true
+                        onLog("Wi-Fi P2P clear channel (0, 0) reason=$reason -> continuing")
+                        onDone()
+                    }
+                }
+            } else {
+                null
+            }
+            setCh.invoke(mgr, ch, 0, 0, listener)
+            if (listener == null) {
+                onLog("Wi-Fi P2P cleared supplicant operating-channel restriction (0, 0)")
+            }
+        } catch (_: Throwable) {
+            onDone?.invoke()
         }
     }
 
@@ -881,16 +1119,25 @@ class Wifi24gTransport(
     }
 
     @SuppressLint("MissingPermission")
-    private fun pollGroupInfo(mgr: WifiP2pManager, ch: WifiP2pManager.Channel, attempt: Int, gen: Int) {
+    private fun pollGroupInfo(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        attempt: Int,
+        gen: Int,
+        requestedChannel: Int,
+        unrestrictedFallback: Boolean,
+    ) {
         if (gen != p2pGen) return
         mgr.requestGroupInfo(ch) { grp ->
             if (gen != p2pGen) return@requestGroupInfo
             if (grp != null && !grp.networkName.isNullOrEmpty()) {
                 onLog("Wi-Fi P2P group info ready on attempt=$attempt ssid=${grp.networkName} owner=${grp.isGroupOwner}")
-                applyP2pGroup(grp)
+                applyP2pGroup(grp, requestedChannel = requestedChannel, unrestrictedFallback = unrestrictedFallback)
             } else if (attempt < 4) {
                 onLog("Wi-Fi P2P group info null on attempt=$attempt -> retry")
-                mainHandler.postDelayed({ pollGroupInfo(mgr, ch, attempt + 1, gen) }, 500L)
+                mainHandler.postDelayed({
+                    pollGroupInfo(mgr, ch, attempt + 1, gen, requestedChannel, unrestrictedFallback)
+                }, 500L)
             } else {
                 p2pStarting = false
                 onLog("Wi-Fi P2P group info timeout after ${attempt + 1} attempts")
@@ -898,23 +1145,163 @@ class Wifi24gTransport(
         }
     }
 
-    private fun applyP2pGroup(group: WifiP2pGroup) {
+    private fun applyP2pGroup(
+        group: WifiP2pGroup,
+        requestedChannel: Int = 149,
+        unrestrictedFallback: Boolean = false,
+    ) {
+        val gen = p2pGen
         ssid = group.networkName.orEmpty().ifEmpty { ssid }
         passphrase = group.passphrase.orEmpty().ifEmpty { passphrase }
-        val freq = if (android.os.Build.VERSION.SDK_INT >= 29) group.frequency else 0
+        val freq = readP2pGroupFrequency(group)
         channel = when {
             freq >= 5000 -> (freq - 5000) / 5
             freq in 2412..2484 -> (freq - 2407) / 5
-            else -> 149
+            // On pre-API 29, if we fell back to unrestricted (0, 0), do NOT fabricate 5745 MHz
+            // or inherit a stale SoftAP channel: keep 0 until probed from the active p2p interface;
+            // VendorCompatPolicy.resolveReportedFrequencyMhz guarantees non-zero for Xiaomi CarWith.
+            unrestrictedFallback -> 0
+            else -> requestedChannel
         }
+        if (P2pChannelPolicy.isClientUnfriendly(freq)) {
+            onLog("WARN: P2P GO came up on ${P2pChannelPolicy.describe(freq)} ($freq MHz) — FCC-domain phones cannot scan channels 12/13!")
+        }
+        logStationCoexistence(ssid, freq)
+
+        val ownerAddr = group.owner?.deviceAddress?.trim()
+        val initialIface = group.`interface`?.takeIf { it.isNotBlank() } ?: findInterfaceByIpv4("192.168.49.1")
+        val initialMac = resolveP2pGroupMac(initialIface, ownerAddr)
+        if (initialMac != null && channel > 0) {
+            finishP2pGroupReady(initialIface, initialMac)
+            return
+        }
+
+        // Ported from MiAuto P2pCredentialWaitPolicy + P2pInterfaceBssid:
+        // Wait up to 3s for p2p interface IPv4/IPv6 EUI-64 link-local address (and pre-API 29
+        // active operating frequency) to settle off the main thread.
+        Thread({
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            var resolvedIface = initialIface
+            var resolvedMac: String? = initialMac
+            var probedChannel = channel
+            while (gen == p2pGen) {
+                if (resolvedIface.isNullOrBlank()) {
+                    resolvedIface = findInterfaceByIpv4("192.168.49.1")
+                }
+                if (probedChannel <= 0 && !resolvedIface.isNullOrBlank()) {
+                    val probedFreq = probeInterfaceFreqMhz(resolvedIface)
+                    if (probedFreq > 0) {
+                        probedChannel = freqMhzToChannel(probedFreq)
+                        onLog("Wi-Fi P2P probed active frequency on $resolvedIface: ${probedFreq}MHz (ch=$probedChannel)")
+                    }
+                }
+                if (resolvedMac == null) {
+                    resolvedMac = resolveP2pGroupMac(resolvedIface, ownerAddr)
+                }
+                val ipReady = resolvedIface != null || getLocalIpv4()?.startsWith("192.168.49.") == true
+                val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                if (P2pCredentialWaitPolicy.ready(
+                        ipReady = ipReady,
+                        owner = group.isGroupOwner,
+                        fromCurrentInterface = resolvedMac != null && resolvedIface != null,
+                        maskedBssid = resolvedMac == null,
+                        elapsedMillis = elapsed,
+                    )
+                ) {
+                    break
+                }
+                try { Thread.sleep(250L) } catch (_: InterruptedException) { break }
+            }
+            if (gen != p2pGen) return@Thread
+            if (resolvedMac == null) {
+                onLog("Wi-Fi P2P BSSID unresolved after wait (${P2pInterfaceBssid.describe(resolvedIface)}); falling back to cached/wildcard")
+                resolvedMac = lastKnownP2pBssid
+            }
+            val finalChannel = probedChannel
+            mainHandler.post {
+                if (gen == p2pGen) {
+                    if (finalChannel > 0) channel = finalChannel
+                    finishP2pGroupReady(resolvedIface, resolvedMac)
+                }
+            }
+        }, "P2pBssidWait").start()
+    }
+
+    private fun finishP2pGroupReady(ifaceName: String?, resolvedMac: String?) {
         connectType = 1 // 1 = Wi-Fi P2P
         transportReady = true
         p2pStarting = false
-        val ownerMac = group.owner?.deviceAddress?.trim()
-        p2pOwnerMac = if (!ownerMac.isNullOrEmpty() && ownerMac != "00:00:00:00:00:00") ownerMac else null
+        p2pOwnerMac = resolvedMac?.takeIf { SoftApBssidPolicy.isUsable(it) }
+        if (p2pOwnerMac != null) {
+            lastKnownP2pBssid = p2pOwnerMac
+        }
         val ip = getLocalIpv4() ?: "192.168.49.1"
-        onLog("Wi-Fi P2P GO ready: SSID=$ssid psk=${passphrase.take(2)}*** freq=${channelToFreq(channel)} IP=$ip ownerMac=${p2pOwnerMac ?: "wildcard"} type=1(P2P)")
+        onLog(
+            "Wi-Fi P2P GO ready: SSID=$ssid psk=${passphrase.take(2)}*** freq=${channelToFreq(channel)} " +
+                "IP=$ip iface=${ifaceName ?: "-"} ownerMac=${p2pOwnerMac ?: "wildcard"} type=1(P2P)",
+        )
         onTransportReady?.invoke(connectType, ssid, channel)
+    }
+
+    private fun resolveP2pGroupMac(ifaceName: String?, ownerAddr: String?): String? {
+        val hwMac = ifaceName?.let { readHardwareAddress(it) }
+        val shellMac = InterfaceMacReader.read(ifaceName)
+        val ipv6Mac = P2pInterfaceBssid.read(ifaceName)
+        val secureMac = try {
+            android.provider.Settings.Secure.getString(context.contentResolver, "wifi_p2p_device_address")
+        } catch (_: Throwable) {
+            null
+        }
+        return SoftApBssidPolicy.choose(
+            staticOverride = ownerAddr,
+            shellMac = shellMac,
+            hardwareAddress = hwMac,
+            ipv6DerivedMac = ipv6Mac,
+        ) ?: SoftApBssidPolicy.choose(staticOverride = secureMac)
+    }
+
+    private fun readHardwareAddress(ifaceName: String): String? = try {
+        NetworkInterface.getByName(ifaceName)?.hardwareAddress
+            ?.takeIf { it.size == 6 }
+            ?.joinToString(":") { "%02x".format(it) }
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun findInterfaceByIpv4(targetIp: String): String? = try {
+        val ifaces = NetworkInterface.getNetworkInterfaces()
+        var found: String? = null
+        while (ifaces != null && ifaces.hasMoreElements()) {
+            val nif = ifaces.nextElement()
+            if (!nif.isUp || nif.isLoopback) continue
+            val addrs = nif.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr is Inet4Address && addr.hostAddress == targetIp) {
+                    found = nif.name
+                    break
+                }
+            }
+            if (found != null) break
+        }
+        found
+    } catch (_: Throwable) {
+        null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun logStationCoexistence(groupSsid: String, groupFreq: Int) {
+        try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val info = wm.connectionInfo ?: return
+            if (info.supplicantState == android.net.wifi.SupplicantState.COMPLETED) {
+                val staFreq = info.frequency
+                if (staFreq > 0) {
+                    onLog("Wi-Fi P2P STA-coexistence notice: car STA connected on ${staFreq}MHz while hosting GO '$groupSsid' (goFreq=${groupFreq}MHz); single-radio retuning can cause video stutter")
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     fun diagnosticSnapshot(): String = buildString {
@@ -931,7 +1318,10 @@ class Wifi24gTransport(
         appendLine("wifiEnabled=${wifiManager?.isWifiEnabled} apState=${apState ?: -1} p2pSupported=${context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI_DIRECT)}")
     }
 
-    fun buildBleConnectionJson(carName: String, phoneManufacturer: String = ""): JSONObject {
+    fun buildBleConnectionJson(
+        carName: String,
+        clientInfo: BleClientInfo = BleClientInfo(),
+    ): JSONObject {
         if (connectType == 2) {
             refreshRunningSoftApConfig(channel)
         }
@@ -945,50 +1335,143 @@ class Wifi24gTransport(
         // ICCOA ServerConnectionInfo "type" (verified against UCarHu ShareLinkService):
         // 1001 = Wi-Fi P2P GO, 1002 = SoftAP (all brands including vivo/OPPO/Xiaomi).
         val wireType = resolveWireConnectType(connectType)
+        val reportedFreq = VendorCompatPolicy.resolveReportedFrequencyMhz(
+            reportedChannel = channel,
+            vendor = clientInfo.vendor,
+            preferredChannel = if (clientInfo.channel > 0) clientInfo.channel else VendorCompatPolicy.DEFAULT_SAFE_5G_CHANNEL,
+            phoneBand = clientInfo.band,
+        )
         return JSONObject().apply {
             put("name", carName)
             put("ssid", ssid)
             put("psk", passphrase)
             put("mac", reportedMac)
-            put("freq", channelToFreq(channel))
+            put("freq", reportedFreq)
             put("port", 0)
             put("type", wireType)
         }
     }
 
-    fun channelToFreq(ch: Int): Int = when {
-        ch == 14 -> 2484
-        ch > 14 -> 5000 + ch * 5
-        else -> 2407 + ch * 5
+    fun channelToFreq(ch: Int): Int = VendorCompatPolicy.channelToFreqMhz(ch)
+
+    private fun freqMhzToChannel(freqMhz: Int): Int = when {
+        freqMhz == 2484 -> 14
+        freqMhz >= 5000 -> (freqMhz - 5000) / 5
+        freqMhz in 2412..2472 -> (freqMhz - 2407) / 5
+        else -> 0
+    }
+
+    private fun readP2pGroupFrequency(group: WifiP2pGroup): Int {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            return group.frequency
+        }
+        return try {
+            val m = WifiP2pGroup::class.java.getMethod("getFrequency")
+            (m.invoke(group) as? Int)?.takeIf { it > 0 } ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    /**
+     * Best-effort off-main-thread read of the live operating frequency on a pre-API 29 `p2p-*`
+     * interface via `iw dev <iface> info` (read-only). Returns 0 if unavailable.
+     */
+    private fun probeInterfaceFreqMhz(ifaceName: String): Int {
+        if (!ifaceName.matches(Regex("[a-zA-Z0-9_.-]+"))) return 0
+        return try {
+            val proc = ProcessBuilder("iw", "dev", ifaceName, "info")
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().use { it.readText() }
+            proc.waitFor(400L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (proc.isAlive) proc.destroyForcibly()
+            val m = Regex("channel\\s+\\d+\\s+\\((\\d{4})\\s*MHz\\)").find(out)
+            m?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        } catch (_: Throwable) {
+            0
+        }
     }
 
     private fun getWifiMacAddress(preferSoftAp: Boolean = true): String? {
         return try {
             val ifaces = NetworkInterface.getNetworkInterfaces()
             val entries = ArrayList<NetIfaceMac>()
+            val apCandidates = ArrayList<ApInterfaceCandidate>()
+            var hasDedicatedSoftApUp = false
             while (ifaces != null && ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
+                val name = iface.name.orEmpty()
+                val isUp = try { iface.isUp } catch (_: Throwable) { false }
+                val isLoopback = try { iface.isLoopback } catch (_: Throwable) { false }
+                if (isUp && isDedicatedSoftApInterface(name)) {
+                    hasDedicatedSoftApUp = true
+                }
                 val hw = try { iface.hardwareAddress } catch (_: Throwable) { null }
-                val mac = if (hw != null && hw.size == 6) {
+                val hwMac = if (hw != null && hw.size == 6) {
                     hw.joinToString(":") { "%02x".format(it) }
                 } else {
                     null
                 }
-                entries += NetIfaceMac(
-                    name = iface.name.orEmpty(),
-                    isUp = try { iface.isUp } catch (_: Throwable) { false },
-                    mac = mac,
+                // Non-blocking MAC recovery only (sysfs + EUI-64 IPv6; never spawn `ip link` on Binder/Main thread)
+                val resolvedMac = SoftApBssidPolicy.choose(
+                    hardwareAddress = hwMac,
+                    shellMac = if (isUp && !isLoopback && (isDedicatedSoftApInterface(name) || name.startsWith("p2p", true))) {
+                        InterfaceMacReader.fromSysfs(name)
+                    } else null,
+                    ipv6DerivedMac = if (isUp && !isLoopback && (isDedicatedSoftApInterface(name) || name.startsWith("p2p", true))) {
+                        P2pInterfaceBssid.read(name)
+                    } else null,
                 )
+                entries += NetIfaceMac(
+                    name = name,
+                    isUp = isUp,
+                    mac = resolvedMac,
+                )
+                val siteIpv4 = try {
+                    iface.inetAddresses.toList()
+                        .filterIsInstance<Inet4Address>()
+                        .firstOrNull { it.isSiteLocalAddress }
+                        ?.hostAddress
+                } catch (_: Throwable) {
+                    null
+                }
+                apCandidates += ApInterfaceCandidate(name, isLoopback, isUp, siteIpv4)
             }
-            selectInterfaceMac(
+            val selected = selectInterfaceMac(
                 ifaces = entries,
                 preferSoftAp = preferSoftAp,
                 localOnlyHotspotBssid = localOnlyHotspotBssid,
                 localOnlyHotspotActive = localOnlyHotspotReservation != null,
             )
+            if (selected != null) return selected
+            // Preserve the wlan0 STA MAC leak guard: if a dedicated SoftAP interface or
+            // LocalOnlyHotspot is active and its real BSSID is masked, return null (wildcard)
+            // instead of falling through to SoftApNetworkPolicy and risking wlan0 STA MAC leakage.
+            if (preferSoftAp && !hasDedicatedSoftApUp && localOnlyHotspotReservation == null) {
+                val pickedAp = SoftApNetworkPolicy.pickApInterface(apCandidates, stationIpv4 = readStationIpv4())
+                if (pickedAp != null) {
+                    return SoftApBssidPolicy.choose(
+                        shellMac = InterfaceMacReader.fromSysfs(pickedAp.name),
+                        hardwareAddress = readHardwareAddress(pickedAp.name),
+                        ipv6DerivedMac = P2pInterfaceBssid.read(pickedAp.name),
+                    )
+                }
+            }
+            null
         } catch (_: Throwable) {
             if (preferSoftAp) localOnlyHotspotBssid else null
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readStationIpv4(): String? = try {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val ipInt = wm?.connectionInfo?.ipAddress ?: 0
+        if (ipInt == 0) null
+        else "${ipInt and 0xFF}.${(ipInt ushr 8) and 0xFF}.${(ipInt ushr 16) and 0xFF}.${(ipInt ushr 24) and 0xFF}"
+    } catch (_: Throwable) {
+        null
     }
 
     fun getLocalIpv4(): String? {
