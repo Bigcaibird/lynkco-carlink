@@ -861,5 +861,7 @@ class Wifi24gTransport(
                 p2pMac ?: wlanMac ?: softApMac
             }
         }
+
+        fun bandLabelForChannel(ch: Int): String = if (ch > 14) "5G" else "2.4G"
     }
 }

@@ -551,4 +551,258 @@ class IccoaProtocolTest {
             IccoaSessionServer.selectAuthResultCode(isQuickReconnect = false, hasPairedPhone = false),
         )
     }
+
+    @Test
+    fun musicInfoDecodeAndIncrementalMerge() {
+        val cover = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        val raw = ProtoWire.Writer().apply {
+            writeString(1, "Jay Chou")
+            writeString(2, "Fantasy")
+            writeString(4, "慢慢等")
+            writeVarintField(5, 240_000L)
+            writeString(6, "爱在西元前")
+            writeInt32Force(10, 12_345)
+            writeBool(11, true)
+            writeBool(12, true)
+            writeBytes(13, cover)
+            writeInt32Force(14, 7)
+            writeString(15, "media-1")
+        }.toByteArray()
+
+        val first = IccoaProto.decodeMusicInfo(raw)
+        assertEquals("爱在西元前", first.title)
+        assertEquals("Jay Chou", first.artist)
+        assertEquals("Fantasy", first.album)
+        assertEquals("慢慢等", first.lyrics)
+        assertEquals(240_000L, first.durationMs)
+        assertEquals(12_345, first.currentTimeMs)
+        assertTrue(first.isFavorite)
+        assertTrue(first.isPlaying)
+        assertArrayEquals(cover, first.coverArt)
+        assertEquals(7, first.appId)
+        assertEquals("media-1", first.mediaId)
+
+        // Progress-only tick preserves track metadata & cover art
+        val tickRaw = ProtoWire.Writer().apply {
+            writeInt32Force(10, 15_000)
+            writeBool(12, true)
+            writeString(15, "media-1")
+        }.toByteArray()
+        val merged = first.mergeWith(IccoaProto.decodeMusicInfo(tickRaw))
+        assertEquals("爱在西元前", merged.title)
+        assertEquals("Jay Chou", merged.artist)
+        assertEquals(15_000, merged.currentTimeMs)
+        assertArrayEquals(cover, merged.coverArt)
+
+        // id = -1 indicates media session destroyed
+        val cleared = merged.mergeWith(
+            IccoaProto.decodeMusicInfo(
+                ProtoWire.Writer().apply { writeInt32Force(14, -1) }.toByteArray(),
+            ),
+        )
+        assertEquals("", cleared.title)
+        assertFalse(cleared.isPlaying)
+        assertEquals(null, cleared.coverArt)
+
+        // Empty stopped frame (no title, no mediaId, not playing, pos=0) also clears stale track
+        val emptyStop = merged.mergeWith(
+            IccoaProto.decodeMusicInfo(ByteArray(0)),
+        )
+        assertEquals("", emptyStop.title)
+        assertFalse(emptyStop.isPlaying)
+        assertEquals(null, emptyStop.coverArt)
+    }
+
+    @Test
+    fun backgroundAndPauseCastEncodingRespectsCompat10() {
+        val bgFull = ProtoWire.readFields(
+            IccoaProto.encodeNotifyCarToBackground(castChannelId = 7236, compat10 = false, timestampMs = 123456L),
+        ).associateBy { it.number }
+        assertEquals(123456L, bgFull[1]!!.varint)
+        assertEquals(7236L, bgFull[2]!!.varint)
+
+        val bgCompat = ProtoWire.readFields(
+            IccoaProto.encodeNotifyCarToBackground(castChannelId = 7236, compat10 = true, timestampMs = 123456L),
+        ).associateBy { it.number }
+        assertEquals(123456L, bgCompat[1]!!.varint)
+        assertEquals(null, bgCompat[2])
+
+        val pauseFull = ProtoWire.readFields(
+            IccoaProto.encodePauseCast(castChannelId = 7246, compat10 = false, timestampMs = 999L),
+        ).associateBy { it.number }
+        assertEquals(999L, pauseFull[1]!!.varint)
+        assertEquals(7246L, pauseFull[2]!!.varint)
+    }
+
+    @Test
+    fun sensorEncodersMatchUcarProtoFieldNumbersAndDoublePrecision() {
+        val gpsBytes = IccoaProto.encodeSensorGps(
+            altitude = 12.5,
+            latitude = 31.2304,
+            longitude = 121.4737,
+            speedKmh = 68,
+            headingDeg = 180,
+            timestampMs = 55555L,
+        )
+        val gpsFields = ProtoWire.readFields(gpsBytes).associateBy { it.number }
+        fun decodeDouble(bytes: ByteArray): Double {
+            var bits = 0L
+            for (i in 0 until 8) {
+                bits = bits or ((bytes[i].toLong() and 0xFFL) shl (i * 8))
+            }
+            return java.lang.Double.longBitsToDouble(bits)
+        }
+        assertEquals(12.5, decodeDouble(gpsFields[1]!!.bytes), 1e-9)
+        assertEquals(31.2304, decodeDouble(gpsFields[2]!!.bytes), 1e-9)
+        assertEquals(121.4737, decodeDouble(gpsFields[3]!!.bytes), 1e-9)
+        assertEquals(68L, gpsFields[6]!!.varint)
+        assertEquals(180L, gpsFields[7]!!.varint)
+        assertEquals(55555L, gpsFields[10]!!.varint)
+
+        val gearFields = ProtoWire.readFields(
+            IccoaProto.encodeSensorGearInfo(IccoaProto.GearState.DRIVE, speedKmh = 42),
+        ).associateBy { it.number }
+        assertEquals(IccoaProto.GearState.DRIVE.toLong(), gearFields[1]!!.varint)
+        assertEquals(42L, gearFields[2]!!.varint)
+
+        val lightsFields = ProtoWire.readFields(
+            IccoaProto.encodeSensorLights(lowBeamOn = true, clearanceLampOn = true, backupLampOn = false),
+        ).associateBy { it.number }
+        assertEquals(1L, lightsFields[1]!!.varint)
+        assertEquals(1L, lightsFields[3]!!.varint)
+        assertEquals(null, lightsFields[4])
+
+        val luxFields = ProtoWire.readFields(
+            IccoaProto.encodeSensorLightInfo(currentLux = 15.0),
+        ).associateBy { it.number }
+        assertEquals(100000.0, decodeDouble(luxFields[1]!!.bytes), 1e-6)
+        assertEquals(0.0, decodeDouble(luxFields[2]!!.bytes), 1e-6)
+        assertEquals(15.0, decodeDouble(luxFields[3]!!.bytes), 1e-6)
+    }
+
+    @Test
+    fun iccoa1xControlMessagesMatchV164Spec() {
+        // GetPortRequest / GetPortResponse
+        val reqSensor = ProtoWire.Writer().apply { writeInt32Force(1, IccoaProto.PortServerType.SENSOR) }.toByteArray()
+        assertEquals(IccoaProto.PortServerType.SENSOR, IccoaProto.decodeGetPortRequest(reqSensor))
+        assertEquals(IccoaProto.Ports.SENSOR, IccoaSessionServer.resolveServerPort(IccoaProto.PortServerType.SENSOR))
+        assertEquals(IccoaProto.Ports.MEDIA, IccoaSessionServer.resolveServerPort(IccoaProto.PortServerType.AUDIO))
+        assertEquals(IccoaProto.Ports.UIBC, IccoaSessionServer.resolveServerPort(IccoaProto.PortServerType.UIBC))
+        assertEquals(0, IccoaSessionServer.resolveServerPort(99))
+
+        val portRespFields = ProtoWire.readFields(IccoaProto.encodeGetPortResponse(true, 57239)).associateBy { it.number }
+        assertEquals(1L, portRespFields[1]!!.varint)
+        assertEquals(57239L, portRespFields[2]!!.varint)
+
+        // NotifyMirrorState
+        val mirrorRaw = ProtoWire.Writer().apply { writeInt32Force(1, IccoaProto.MirrorState.GO_TO_DESKTOP) }.toByteArray()
+        assertEquals(IccoaProto.MirrorState.GO_TO_DESKTOP, IccoaProto.decodeNotifyMirrorState(mirrorRaw))
+
+        // NotifyPhoneState (method=9 seen in Xiaomi Redmi K40 log)
+        val psRaw = ProtoWire.Writer().apply {
+            writeInt32Force(1, 3) // OFFHOOK
+            writeBool(2, true)
+            writeBool(4, true)
+            writeBool(6, true)
+        }.toByteArray()
+        val ps = IccoaProto.decodeNotifyPhoneState(psRaw)
+        assertEquals(3, ps.callState)
+        assertTrue(ps.isScreenLocked)
+        assertFalse(ps.isWechatQqCall)
+        assertTrue(ps.isVoiceAssistantActive)
+        assertFalse(ps.isLowPower)
+        assertTrue(ps.isOverheat)
+
+        // BluetoothMacInfo (method=22 seen in Xiaomi Redmi K40 log)
+        val btRaw = ProtoWire.Writer().apply {
+            writeInt32Force(1, 0)
+            writeString(2, "28:0F:EB:47:3C:59")
+            writeString(3, "32:CE:1D:C9:C5:18")
+        }.toByteArray()
+        val bt = IccoaProto.decodeBluetoothMacInfo(btRaw)
+        assertEquals(0, bt.opType)
+        assertEquals("28:0F:EB:47:3C:59", bt.btMac)
+        assertEquals("32:CE:1D:C9:C5:18", bt.origBtMac)
+
+        // AppListChanged (packed repeated int32 + repeated varint)
+        val packedRaw = ProtoWire.Writer().apply {
+            writeBytes(1, byteArrayOf(5, 12, 18))
+            writeInt32Force(2, IccoaProto.AppListState.UPDATED)
+        }.toByteArray()
+        val packed = IccoaProto.decodeAppListChanged(packedRaw)
+        assertEquals(listOf(5, 12, 18), packed.appIds)
+        assertEquals(IccoaProto.AppListState.UPDATED, packed.state)
+
+        val unpackedRaw = ProtoWire.Writer().apply {
+            writeInt32Force(1, 7)
+            writeInt32Force(1, 9)
+            writeInt32Force(2, IccoaProto.AppListState.INSTALLED)
+        }.toByteArray()
+        val unpacked = IccoaProto.decodeAppListChanged(unpackedRaw)
+        assertEquals(listOf(7, 9), unpacked.appIds)
+        assertEquals(IccoaProto.AppListState.INSTALLED, unpacked.state)
+
+        // NotifySwitchDayOrNight (method=15)
+        val dayFields = ProtoWire.readFields(IccoaProto.encodeNotifySwitchDayOrNight(false)).associateBy { it.number }
+        val nightFields = ProtoWire.readFields(IccoaProto.encodeNotifySwitchDayOrNight(true)).associateBy { it.number }
+        assertEquals(IccoaProto.DayOrNightMode.DAY.toLong(), dayFields[1]!!.varint)
+        assertEquals(IccoaProto.DayOrNightMode.NIGHT.toLong(), nightFields[1]!!.varint)
+    }
+
+    @Test
+    fun sessionCompat1xAutoNegotiatesFromPhoneWorkModes() {
+        // vivo 2.0 dual-stream phone (reports 0x800) auto-selects 2.0 mode
+        assertFalse(
+            IccoaSessionServer.resolveSessionCompat1x(
+                phoneWorkModes = IccoaProto.WorkModes.LYNKCO_DUAL_STREAM_DEFAULT,
+                protocolCompat10Override = false,
+            ),
+        )
+        // Xiaomi/OPPO 1.x phone (reports 0x5, no 0x800) auto-selects 1.x compat mode
+        assertTrue(
+            IccoaSessionServer.resolveSessionCompat1x(
+                phoneWorkModes = 0x5,
+                protocolCompat10Override = false,
+            ),
+        )
+        // Manual override still forces 1.x compat even on a 2.0 phone
+        assertTrue(
+            IccoaSessionServer.resolveSessionCompat1x(
+                phoneWorkModes = IccoaProto.WorkModes.LYNKCO_DUAL_STREAM_DEFAULT,
+                protocolCompat10Override = true,
+            ),
+        )
+    }
+
+    @Test
+    fun wirelessBandLabelFollowsActualChannel() {
+        assertEquals("2.4G", Wifi24gTransport.bandLabelForChannel(1))
+        assertEquals("2.4G", Wifi24gTransport.bandLabelForChannel(6))
+        assertEquals("2.4G", Wifi24gTransport.bandLabelForChannel(11))
+        assertEquals("2.4G", Wifi24gTransport.bandLabelForChannel(14))
+        assertEquals("5G", Wifi24gTransport.bandLabelForChannel(36))
+        assertEquals("5G", Wifi24gTransport.bandLabelForChannel(149))
+    }
+
+    @Test
+    fun iccoa1xSessionLocksEffectiveDesktopModeToScheme2() {
+        assertEquals(
+            com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD,
+            IccoaSessionServer.resolveEffectiveDesktopMode(
+                sessionCompat1x = true,
+                preferred = com.lynkco.carlink.config.VivoDesktopMode.FUSION_APPS_CLUSTER_MAP,
+            ),
+        )
+        assertEquals(
+            com.lynkco.carlink.config.VivoDesktopMode.FUSION_APPS_CLUSTER_MAP,
+            IccoaSessionServer.resolveEffectiveDesktopMode(
+                sessionCompat1x = false,
+                preferred = com.lynkco.carlink.config.VivoDesktopMode.FUSION_APPS_CLUSTER_MAP,
+            ),
+        )
+        // Center single-screen fusion apps depend on APP_FULLSCREEN_CAST (0x4), not 0x800
+        assertTrue(IccoaSessionServer.supportsCenterFusionApps(0x5)) // Xiaomi 1.x: 0x1 | 0x4
+        assertTrue(IccoaSessionServer.supportsCenterFusionApps(IccoaProto.WorkModes.LYNKCO_DUAL_STREAM_DEFAULT))
+        assertFalse(IccoaSessionServer.supportsCenterFusionApps(0x1)) // NORMAL_CAST mirror only
+    }
 }

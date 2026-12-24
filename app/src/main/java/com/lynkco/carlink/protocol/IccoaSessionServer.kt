@@ -1,7 +1,9 @@
 package com.lynkco.carlink.protocol
 
 import android.media.AudioManager
+import com.lynkco.carlink.carlink.MusicSnapshot
 import com.lynkco.carlink.carlink.NaviSnapshot
+import com.lynkco.carlink.carlink.PhoneStateSnapshot
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.InetSocketAddress
@@ -31,6 +33,9 @@ class IccoaSessionServer(
     private val onAppDetailInfoReceived: (List<IccoaProto.PhoneAppInfo>) -> Unit = {},
     private val onSecondaryChannelReady: (port: Int) -> Unit,
     private val onNavigationReceived: (NaviSnapshot) -> Unit,
+    private val onMusicReceived: (MusicSnapshot) -> Unit = {},
+    private val onPhoneStateReceived: (PhoneStateSnapshot) -> Unit = {},
+    private val onMirrorStateChanged: (Int) -> Unit = {},
     private val onAudioStateChanged: (audioType: Int, state: Int) -> Unit = { _, _ -> },
     private val onAppStateChanged: (appId: Int, pkg: String, state: Int, castChannelId: Int, rotation: Int) -> Unit = { _, _, _, _, _ -> },
     private val onDisconnected: (String) -> Unit,
@@ -39,6 +44,7 @@ class IccoaSessionServer(
     private val running = AtomicBoolean(false)
     private val sessionGen = AtomicLong(0L)
     private val sendExec = Executors.newSingleThreadExecutor()
+    private val sensorSendExec = Executors.newSingleThreadExecutor()
 
     private val audioPlayer = IccoaAudioPlayer(audioManager, onLog)
 
@@ -56,6 +62,9 @@ class IccoaSessionServer(
     private var activeSensorSessionGen: Long = 0L
 
     @Volatile
+    private var sensorOut: DataOutputStream? = null
+
+    @Volatile
     private var controlOut: DataOutputStream? = null
 
     @Volatile
@@ -63,6 +72,10 @@ class IccoaSessionServer(
 
     @Volatile
     var lastPhoneWorkModes: Int = 0
+        private set
+
+    @Volatile
+    var sessionCompat1x: Boolean = protocolCompat10Provider()
         private set
 
     @Volatile
@@ -105,6 +118,8 @@ class IccoaSessionServer(
         activeControlSocket = null
         activeSensorSocket = null
         activeSensorSessionGen = 0L
+        sensorOut = null
+        sessionCompat1x = protocolCompat10Provider()
         audioPlayer.disconnect()
         controlOut = null
         sessionKey = null
@@ -169,7 +184,7 @@ class IccoaSessionServer(
     }
 
     fun sendNotifyCarToForeground(castChannelId: Int = IccoaProto.Ports.RTSP_PRIMARY) {
-        val compat10 = protocolCompat10Provider()
+        val compat10 = sessionCompat1x
         val payload = ProtoWire.Writer().apply {
             writeVarintField(1, System.currentTimeMillis())
             if (!compat10) {
@@ -182,7 +197,112 @@ class IccoaSessionServer(
             messageType = MessageType.SEND,
             payload = payload,
         )
-        sendControlFrame(frame, "NotifyCarToForeground(ch=$castChannelId, compat10=$compat10)")
+        sendControlFrame(frame, "NotifyCarToForeground(ch=$castChannelId, compat1x=$compat10)")
+    }
+
+    fun sendNotifyCarToBackground(castChannelId: Int = IccoaProto.Ports.RTSP_PRIMARY) {
+        val compat10 = sessionCompat1x
+        val payload = IccoaProto.encodeNotifyCarToBackground(castChannelId, compat10)
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.NOTIFY_CAR_TO_BACKGROUND,
+            messageType = MessageType.SEND,
+            payload = payload,
+        )
+        sendControlFrame(frame, "NotifyCarToBackground(ch=$castChannelId, compat1x=$compat10)")
+    }
+
+    fun sendPauseCast(castChannelId: Int = IccoaProto.Ports.RTSP_PRIMARY) {
+        val compat10 = sessionCompat1x
+        // ICCOA 1.x (verified in UCar SDK v1.6.4 ControlIndex) ends at field 40 and does not define PAUSE_CAST (41).
+        if (compat10) {
+            onLog("PauseCast skipped in ICCOA 1.x session (method=41 undefined in 1.6.4)")
+            return
+        }
+        val payload = IccoaProto.encodePauseCast(castChannelId, compat10 = false)
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.PAUSE_CAST,
+            messageType = MessageType.SEND,
+            payload = payload,
+        )
+        sendControlFrame(frame, "PauseCast(ch=$castChannelId)")
+    }
+
+    fun sendNotifySwitchDayOrNight(isNight: Boolean) {
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.NOTIFY_SWITCH_DAY_OR_NIGHT,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodeNotifySwitchDayOrNight(isNight),
+        )
+        sendControlFrame(frame, "NotifySwitchDayOrNight(isNight=$isNight)")
+    }
+
+    fun isSensorConnected(): Boolean = activeSensorSocket != null && sensorOut != null
+
+    fun sendSensorGps(
+        altitude: Double,
+        latitude: Double,
+        longitude: Double,
+        speedKmh: Int,
+        headingDeg: Int,
+        timestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val payload = IccoaProto.encodeSensorGps(
+            altitude = altitude,
+            latitude = latitude,
+            longitude = longitude,
+            speedKmh = speedKmh,
+            headingDeg = headingDeg,
+            timestampMs = timestampMs,
+        )
+        sendSensorFrame(IccoaProto.SensorMethod.GPS, payload, null)
+    }
+
+    fun sendSensorGear(gearState: Int, speedKmh: Int) {
+        val payload = IccoaProto.encodeSensorGearInfo(gearState = gearState, speedKmh = speedKmh)
+        sendSensorFrame(IccoaProto.SensorMethod.GEAR_INFO, payload, null)
+    }
+
+    fun sendSensorDayNight(isNight: Boolean, backupLampOn: Boolean = false) {
+        val lightsPayload = IccoaProto.encodeSensorLights(
+            lowBeamOn = isNight,
+            clearanceLampOn = isNight,
+            backupLampOn = backupLampOn,
+        )
+        sendSensorFrame(IccoaProto.SensorMethod.LIGHTS, lightsPayload, null)
+        val luxPayload = IccoaProto.encodeSensorLightInfo(
+            currentLux = if (isNight) 15.0 else 5000.0,
+        )
+        sendSensorFrame(IccoaProto.SensorMethod.LIGHT_SENSOR_INFO, luxPayload, null)
+    }
+
+    private fun sendSensorFrame(methodIndex: Int, rawPayload: ByteArray, logLabel: String?) {
+        val out = sensorOut ?: return
+        val key = sessionKey
+        val finalPayload = if (key != null && rawPayload.isNotEmpty()) {
+            IccoaCrypto.encryptUCarPayload(key, rawPayload)
+        } else {
+            rawPayload
+        }
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.SENSOR,
+            methodIndex = methodIndex,
+            messageType = MessageType.SEND,
+            payload = finalPayload,
+        )
+        val bytes = frame.encode()
+        sensorSendExec.execute {
+            if (sensorOut !== out) return@execute
+            try {
+                out.write(bytes)
+                out.flush()
+                if (logLabel != null) onLog("SENSOR TX -> $logLabel (len=${bytes.size}B)")
+            } catch (t: Throwable) {
+                onLog("SENSOR TX failed (m=$methodIndex): ${t.message}")
+            }
+        }
     }
 
     fun sendGetAppList() {
@@ -328,9 +448,13 @@ class IccoaSessionServer(
                             pendingSessionKey = IccoaCrypto.deriveSessionKey(shared, authReq.randomNa + nb)
                         }
 
+                        val compat10 = resolveSessionCompat1x(
+                            phoneWorkModes = authReq.workModes,
+                            protocolCompat10Override = protocolCompat10Provider(),
+                        )
+                        sessionCompat1x = compat10
                         val cfg = carConfigProvider()
                         val screenInfo = "${cfg.screenWidth}_${cfg.screenHeight}_${cfg.dpi}_${cfg.videoWidth}_${cfg.videoHeight}"
-                        val compat10 = protocolCompat10Provider()
                         val negotiatedVer = selectAuthProtocolVersion(
                             phoneVersion = authReq.version,
                             protocolCompat10 = compat10,
@@ -361,7 +485,7 @@ class IccoaSessionServer(
                         )
                         output.write(respFrame.encode())
                         output.flush()
-                        onLog("AUTH response sent (quickReconnect=$isQuickReconnect, ver=$negotiatedVer, workModes=0x${Integer.toHexString(authWorkModes)}, cfgModes=0x${Integer.toHexString(cfg.workModes)})")
+                        onLog("AUTH response sent (quickReconnect=$isQuickReconnect, autoCompat1x=$compat10, ver=$negotiatedVer, workModes=0x${Integer.toHexString(authWorkModes)}, cfgModes=0x${Integer.toHexString(cfg.workModes)})")
                     }
                     IccoaProto.AuthMethod.GET_ATTRIBUTES_REQUEST -> {
                         val reqJson = IccoaProto.decodeGetAttributesRequest(frame.payload)
@@ -431,6 +555,8 @@ class IccoaSessionServer(
                     sock.keepAlive = true
                     sock.tcpNoDelay = true
                     val prev = activeSensorSocket
+                    val newOut = DataOutputStream(sock.getOutputStream())
+                    sensorOut = newOut
                     activeSensorSocket = sock
                     activeSensorSessionGen = myGen
                     if (prev != null && prev !== sock) {
@@ -453,6 +579,7 @@ class IccoaSessionServer(
                         if (activeSensorSocket === sock) {
                             activeSensorSocket = null
                             activeSensorSessionGen = 0L
+                            sensorOut = null
                         }
                     }
                     return@Thread
@@ -549,7 +676,7 @@ class IccoaSessionServer(
             // heartbeat as proof of connection (RES frames are consumed by its request manager),
             // so without this the phone UI stays "未连接" even though control/media are alive.
             startHeartbeatLoop(socket)
-            if (!protocolCompat10Provider()) {
+            if (!sessionCompat1x) {
                 sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
             }
             var firstHeartbeatLogged = false
@@ -586,7 +713,9 @@ class IccoaSessionServer(
                     try { activeSensorSocket?.close() } catch (_: Throwable) {}
                     activeSensorSocket = null
                     activeSensorSessionGen = 0L
+                    sensorOut = null
                 }
+                sessionCompat1x = protocolCompat10Provider()
                 audioPlayer.disconnect()
                 onLog("CONTROL channel released for peer $peerIp")
             }
@@ -723,6 +852,46 @@ class IccoaSessionServer(
                 val targetCh = if (ch > 0) ch else IccoaProto.Ports.RTSP_PRIMARY
                 onAppStateChanged(appId, pkg, st, targetCh, rotation)
             }
+            IccoaProto.ControlMethod.GET_PORT_REQUEST -> {
+                val serverType = IccoaProto.decodeGetPortRequest(frame.payload)
+                val port = resolveServerPort(serverType)
+                val resp = IccoaFrame.createCarPb3(
+                    category = CmdCategory.CONTROL,
+                    methodIndex = IccoaProto.ControlMethod.GET_PORT_RESPONSE,
+                    messageType = MessageType.RES,
+                    payload = IccoaProto.encodeGetPortResponse(success = port > 0, port = port),
+                    seqId = frame.seqId,
+                )
+                sendControlFrame(resp, "GetPortResponse(type=$serverType -> port=$port)")
+            }
+            IccoaProto.ControlMethod.NOTIFY_MIRROR_STATE -> {
+                val mirrorState = IccoaProto.decodeNotifyMirrorState(frame.payload)
+                onLog("MIRROR_STATE RX: state=$mirrorState")
+                onMirrorStateChanged(mirrorState)
+            }
+            IccoaProto.ControlMethod.NOTIFY_PHONE_STATE -> {
+                val ps = IccoaProto.decodeNotifyPhoneState(frame.payload)
+                onLog("PHONE_STATE RX: cs=${ps.callState} locked=${ps.isScreenLocked} voip=${ps.isWechatQqCall} vr=${ps.isVoiceAssistantActive} lowPwr=${ps.isLowPower} overheat=${ps.isOverheat}")
+                onPhoneStateReceived(ps)
+            }
+            IccoaProto.ControlMethod.BLUETOOTH_MAC -> {
+                val bt = IccoaProto.decodeBluetoothMacInfo(frame.payload)
+                onLog("BLUETOOTH_MAC RX: op=${bt.opType} mac=${bt.btMac} orig=${bt.origBtMac}")
+            }
+            IccoaProto.ControlMethod.APP_LIST_CHANGED -> {
+                val changed = IccoaProto.decodeAppListChanged(frame.payload)
+                onLog("APP_LIST_CHANGED RX: state=${changed.state} ids=${changed.appIds.joinToString(",")}")
+                if (changed.state == IccoaProto.AppListState.UPDATED && changed.appIds.isNotEmpty()) {
+                    sendGetAppDetailInfo(changed.appIds)
+                } else {
+                    sendGetAppList()
+                }
+            }
+            IccoaProto.ControlMethod.NOTIFY_MUSIC_INFO -> {
+                val music = IccoaProto.decodeMusicInfo(frame.payload)
+                onLog("MUSIC RX: playing=${music.isPlaying} title='${music.title}' artist='${music.artist}' album='${music.album}' pos=${music.currentTimeMs}/${music.durationMs}ms id=${music.appId}")
+                onMusicReceived(music)
+            }
             IccoaProto.ControlMethod.NOTIFY_NAVIGATION_INFO -> {
                 val navi = IccoaProto.decodeNavigationInfo(frame.payload)
                 onLog("NAVI RX: nav=${navi.navigating} dist='${navi.distance}${navi.distanceUnit}' op='${navi.operation}' road='${navi.where}' t1='${navi.title1}' t2='${navi.title2}' icon=${navi.directionIcon?.size ?: 0}B")
@@ -763,6 +932,35 @@ class IccoaSessionServer(
         const val ICCOA_PROTOCOL_VERSION_CODE_1_5 = 1281
         const val AUTH_RESULT_OK = 0
         const val AUTH_RESULT_RESTART_NORMAL_PAIRING = 1
+
+        internal fun resolveSessionCompat1x(
+            phoneWorkModes: Int,
+            protocolCompat10Override: Boolean,
+        ): Boolean = if (protocolCompat10Override) {
+            true
+        } else {
+            (phoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) == 0
+        }
+
+        internal fun resolveEffectiveDesktopMode(
+            sessionCompat1x: Boolean,
+            preferred: com.lynkco.carlink.config.VivoDesktopMode,
+        ): com.lynkco.carlink.config.VivoDesktopMode = if (sessionCompat1x) {
+            com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD
+        } else {
+            preferred
+        }
+
+        /** Center single-screen fusion app drawer is unlocked whenever the phone advertises `APP_FULLSCREEN_CAST (0x4)`. */
+        internal fun supportsCenterFusionApps(phoneWorkModes: Int): Boolean =
+            (phoneWorkModes and IccoaProto.WorkModes.APP_FULLSCREEN_CAST) != 0
+
+        internal fun resolveServerPort(serverType: Int): Int = when (serverType) {
+            IccoaProto.PortServerType.SENSOR -> IccoaProto.Ports.SENSOR
+            IccoaProto.PortServerType.AUDIO -> IccoaProto.Ports.MEDIA
+            IccoaProto.PortServerType.UIBC -> IccoaProto.Ports.UIBC
+            else -> 0
+        }
 
         /**
          * If a phone attempts key-based quick reconnect (`authPk` omitted) against a head unit

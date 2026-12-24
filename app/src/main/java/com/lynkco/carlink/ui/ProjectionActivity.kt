@@ -61,8 +61,12 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
     private lateinit var tvSideNaviSub: TextView
     private lateinit var btnSideCluster: Button
     private lateinit var btnSideOpenMap: Button
+    private lateinit var btnSideMirrorToggle: Button
+    private lateinit var btnPhoneMirrorToggle: Button
 
     private var appliedPortraitSplit: Boolean? = null
+    private var appliedMirrorExpanded: Boolean = false
+    private var phoneMirrorExpanded: Boolean = false // Default: pure fusion apps desktop, mirror hidden
     private var appliedVideoRotation: Int = 0
     private var appliedVideoW: Int = 0
     private var appliedVideoH: Int = 0
@@ -366,7 +370,9 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         }
 
         val isScheme3 = app.prefs.vivoDesktopMode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
-        val isDualStream = !app.prefs.protocolCompat10
+        val isDualStream = app.carLinkManager.isDualStreamSession()
+        val canUseFusionApps = isDualStream || app.carLinkManager.supportsCenterFusionApps()
+        val showFusionUi = (isDualStream && isScheme3) || (!isDualStream && canUseFusionApps)
 
         btnVivoModeSwitch = Button(this).apply {
             text = if (isScheme3) "切方案2" else "切方案3"
@@ -395,7 +401,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         }
         btnFusionDrawer = Button(this).apply {
             text = "融合应用"
-            visibility = if (isDualStream && isScheme3) View.VISIBLE else View.GONE
+            visibility = if (showFusionUi) View.VISIBLE else View.GONE
             stylePillButton(this)
             layoutParams = btnParams
             setOnClickListener {
@@ -420,6 +426,15 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                     app.clusterController.setMode(mode)
                     app.clusterController.enableClusterProjection("投屏页一键切仪表")
                 }
+                closeFloatingMenu()
+            }
+        }
+        btnPhoneMirrorToggle = Button(this).apply {
+            text = "手机镜像"
+            stylePillButton(this)
+            layoutParams = btnParams
+            setOnClickListener {
+                togglePhoneMirror()
                 closeFloatingMenu()
             }
         }
@@ -465,6 +480,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         menuCard.addView(btnVivoModeSwitch)
         menuCard.addView(btnJoviHome)
         menuCard.addView(btnFusionDrawer)
+        menuCard.addView(btnPhoneMirrorToggle)
         menuCard.addView(btnClusterToggle)
         menuCard.addView(btnTune)
         menuCard.addView(btnExit)
@@ -912,6 +928,8 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                     it.label.contains("高德") || it.packageName == "com.autonavi.minimap" || it.category == 0
                 }
                 if (mapApp != null) {
+                    phoneMirrorExpanded = false
+                    updateMirrorToggleLabels()
                     app.carLinkManager.invokeFusionApp(mapApp)
                 }
             }
@@ -957,8 +975,30 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
             setTextColor(Color.parseColor("#64748B"))
             textSize = 13f
         }
+        btnSideMirrorToggle = Button(this).apply {
+            text = "手机镜像"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 13f
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpInt(12).toFloat()
+                setColor(Color.parseColor("#1E293B"))
+                setStroke(1, Color.parseColor("#334155"))
+            }
+            setPadding(dpInt(14), 0, dpInt(14), 0)
+            setOnClickListener { togglePhoneMirror() }
+        }
         appsHeader.addView(tvAppsTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        appsHeader.addView(tvSideAppsCount)
+        appsHeader.addView(
+            tvSideAppsCount,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dpInt(12)
+            },
+        )
+        appsHeader.addView(
+            btnSideMirrorToggle,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dpInt(34)),
+        )
         appsCard.addView(appsHeader)
 
         sideHomeGrid = GridLayout(this).apply {
@@ -984,8 +1024,27 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         return side
     }
 
+    private fun togglePhoneMirror() {
+        phoneMirrorExpanded = !phoneMirrorExpanded
+        updateMirrorToggleLabels()
+        val curSplit = appliedPortraitSplit ?: true
+        updatePortraitSplitLayout(
+            isPortraitSplit = curSplit,
+            rotation = appliedVideoRotation,
+            rawW = appliedVideoW,
+            rawH = appliedVideoH,
+        )
+    }
+
+    private fun updateMirrorToggleLabels() {
+        val label = if (phoneMirrorExpanded) "隐藏镜像" else "手机镜像"
+        if (::btnSideMirrorToggle.isInitialized) btnSideMirrorToggle.text = label
+        if (::btnPhoneMirrorToggle.isInitialized) btnPhoneMirrorToggle.text = label
+    }
+
     private fun updatePortraitSplitLayout(isPortraitSplit: Boolean, rotation: Int, rawW: Int, rawH: Int) {
         appliedPortraitSplit = isPortraitSplit
+        appliedMirrorExpanded = phoneMirrorExpanded
         appliedVideoRotation = rotation
         appliedVideoW = rawW
         appliedVideoH = rawH
@@ -994,6 +1053,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         val rootH = rootContainer.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
 
         if (!isPortraitSplit) {
+            videoStage.visibility = View.VISIBLE
             vivoSideHome.visibility = View.GONE
             videoStage.setBackgroundColor(Color.BLACK)
             videoStage.setPadding(0, 0, 0, 0)
@@ -1031,7 +1091,24 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
+        } else if (!phoneMirrorExpanded) {
+            // Pure Fusion Apps desktop: hide phone mirror by default until user taps "手机镜像"
+            videoStage.visibility = View.GONE
+            vivoSideHome.visibility = View.VISIBLE
+            vivoSideHome.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+            )
+            if (::sideHomeGrid.isInitialized) {
+                sideHomeGrid.columnCount = 7
+            }
+            updateMirrorToggleLabels()
         } else {
+            videoStage.visibility = View.VISIBLE
+            if (::sideHomeGrid.isInitialized) {
+                sideHomeGrid.columnCount = 5
+            }
+            updateMirrorToggleLabels()
             val portraitAspect = if (rawW > 0 && rawH > 0) {
                 minOf(rawW, rawH).toFloat() / maxOf(rawW, rawH).toFloat()
             } else {
@@ -1142,12 +1219,14 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
 
     private fun populateFusionGrid(apps: List<IccoaProto.PhoneAppInfo>) {
         val isScheme3 = app.prefs.vivoDesktopMode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
-        val isDualStream = !app.prefs.protocolCompat10
+        val isDualStream = app.carLinkManager.isDualStreamSession()
+        val canUseFusionApps = isDualStream || app.carLinkManager.supportsCenterFusionApps()
+        val showFusionUi = (isDualStream && isScheme3) || (!isDualStream && canUseFusionApps)
         btnVivoModeSwitch.visibility = if (isDualStream) View.VISIBLE else View.GONE
         btnVivoModeSwitch.text = if (isScheme3) "切方案2" else "切方案3"
-        btnFusionDrawer.visibility = if (isDualStream && isScheme3) View.VISIBLE else View.GONE
+        btnFusionDrawer.visibility = if (showFusionUi) View.VISIBLE else View.GONE
         btnFusionDrawer.text = if (apps.isNotEmpty()) "融合应用(${apps.size})" else "融合应用"
-        if (!isScheme3) {
+        if (!showFusionUi) {
             fusionDrawer.visibility = View.GONE
             autoOpenedFusionForMode = false
         }
@@ -1157,10 +1236,14 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         }
         populateAppGrid(fusionGrid, apps, iconSizePx = 76, labelWidthPx = 120) { item ->
             fusionDrawer.visibility = View.GONE
+            phoneMirrorExpanded = false
+            updateMirrorToggleLabels()
             app.carLinkManager.invokeFusionApp(item)
         }
         if (::sideHomeGrid.isInitialized) {
             populateAppGrid(sideHomeGrid, apps, iconSizePx = 68, labelWidthPx = 112) { item ->
+                phoneMirrorExpanded = false
+                updateMirrorToggleLabels()
                 app.carLinkManager.invokeFusionApp(item)
             }
         }
@@ -1254,6 +1337,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         app.clusterController.bindHostActivity(this)
         app.carLinkManager.addListener(this)
         app.carLinkManager.ensureStarted()
+        app.carLinkManager.onCenterProjectionForegrounded()
         populateFusionGrid(app.carLinkManager.fusionApps)
     }
 
@@ -1299,8 +1383,11 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
             btnSideCluster.text = if (clusterActive) "关闭仪表" else "仪表高德"
         }
 
-        val isScheme3Mode = state.scheme3Active ||
-            app.prefs.vivoDesktopMode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
+        val isDualStream = app.carLinkManager.isDualStreamSession()
+        val isScheme3Mode = isDualStream && (
+            state.scheme3Active ||
+                app.prefs.vivoDesktopMode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
+            )
         val isRotatedByMeta = state.centerVideoRotation == 1 || state.centerVideoRotation == 3
         val isNativePortraitBuffer = state.centerVideoW in 1 until state.centerVideoH
         val isRotatedPortraitBuffer = state.centerVideoW in 720..1440 &&
@@ -1309,8 +1396,11 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         val isLandscapeAppActive = state.centerAppPkg.isNotBlank() &&
             !state.centerAppPkg.contains("mirror", ignoreCase = true) &&
             !isRotatedByMeta && !isNativePortraitBuffer && !isRotatedPortraitBuffer
-        // Default Scheme 3 home screen: left upright phone mirror + right vivo side home
+        // Default Scheme 3 home screen: pure Fusion Apps desktop (phone mirror hidden unless toggled)
         val isPortraitSplit = isScheme3Mode && !isLandscapeAppActive
+        if (::btnPhoneMirrorToggle.isInitialized) {
+            btnPhoneMirrorToggle.visibility = if (isScheme3Mode) View.VISIBLE else View.GONE
+        }
         val effectiveRotation = when {
             isRotatedByMeta -> state.centerVideoRotation
             isRotatedPortraitBuffer -> 3
@@ -1318,6 +1408,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
             else -> state.centerVideoRotation
         }
         if (appliedPortraitSplit != isPortraitSplit ||
+            appliedMirrorExpanded != phoneMirrorExpanded ||
             appliedVideoRotation != effectiveRotation ||
             appliedVideoW != state.centerVideoW ||
             appliedVideoH != state.centerVideoH
@@ -1342,20 +1433,24 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                     .filter { it.isNotBlank() }
                     .joinToString(" · ")
                 tvSideNaviSub.text = sub.ifBlank { "高德导航已同步至仪表" }
+            } else if (phoneMirrorExpanded) {
+                tvSideNaviTitle.text = "手机镜像已开启"
+                tvSideNaviSub.text = "左侧竖屏可直触操作手机，点击「隐藏镜像」切回纯融合桌面"
             } else {
-                tvSideNaviTitle.text = "手机镜像已连接"
-                tvSideNaviSub.text = "左侧竖屏可直触操作手机，点击下方图标切换融合应用"
+                tvSideNaviTitle.text = "融合应用桌面已就绪"
+                tvSideNaviSub.text = "点击下方图标打开车载融合应用，或点击「手机镜像」查看手机屏幕"
             }
         }
 
         val isCasting = state.phase == com.lynkco.carlink.carlink.LinkPhase.CASTING
+        val showOverlayHint = !isCasting && !(isPortraitSplit && !phoneMirrorExpanded)
         when (state.videoTarget) {
             VideoTarget.CLUSTER -> {
-                tvOverlayHint.visibility = if (isCasting) View.GONE else View.VISIBLE
+                tvOverlayHint.visibility = if (showOverlayHint) View.VISIBLE else View.GONE
                 tvOverlayHint.text = "双路流投屏中：中控(7236) + 仪表地图(7246)"
             }
             VideoTarget.CENTER -> {
-                tvOverlayHint.visibility = if (isCasting) View.GONE else View.VISIBLE
+                tvOverlayHint.visibility = if (showOverlayHint) View.VISIBLE else View.GONE
                 tvOverlayHint.text = "${state.phase.label}\n${state.statusDetail}"
             }
         }

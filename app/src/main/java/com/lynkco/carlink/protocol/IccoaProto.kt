@@ -1,6 +1,8 @@
 package com.lynkco.carlink.protocol
 
+import com.lynkco.carlink.carlink.MusicSnapshot
 import com.lynkco.carlink.carlink.NaviSnapshot
+import com.lynkco.carlink.carlink.PhoneStateSnapshot
 
 /**
  * ICCOA 2.0 / 3.0 Proto3 message codecs derived directly from app/src/main/proto/ucar.proto.
@@ -16,9 +18,12 @@ object IccoaProto {
         const val NOTIFY_CAR_TO_BACKGROUND = 5
         const val NOTIFY_MIRROR_STATE = 7
         const val NOTIFY_AUDIO_PLAYER_STATE = 8
+        const val NOTIFY_PHONE_STATE = 9
         const val NOTIFY_MUSIC_INFO = 10
         const val NOTIFY_NAVIGATION_INFO = 11
         const val CUSTOM_KEY_EVENT = 12
+        const val NOTIFY_SWITCH_DAY_OR_NIGHT = 15
+        const val BLUETOOTH_MAC = 22
         const val DISCONNECT = 23
         const val GET_UCAR_CONFIG_REQUEST = 24
         const val GET_UCAR_CONFIG_RESPONSE = 25
@@ -47,6 +52,58 @@ object IccoaProto {
 
     object CertMethod {
         const val CAR_CERTIFICATE = 1
+    }
+
+    // SensorIndex field numbers (from ucar.proto)
+    object SensorMethod {
+        const val GPS = 1
+        const val LIGHTS = 2
+        const val GYRO_SCOPE = 3
+        const val ACCELERATION = 4
+        const val OIL = 5
+        const val GEAR_INFO = 6
+        const val LIGHT_SENSOR_INFO = 7
+        const val BATTERY = 8
+    }
+
+    // GearInfo.GearState enum (from ucar.proto)
+    object GearState {
+        const val UNKNOWN = 0
+        const val PARK = 1
+        const val DRIVE = 2
+        const val REVERSE = 3
+        const val NEUTRAL = 4
+    }
+
+    // NotifyMirrorState.MirrorState (verified from 1.6.4 UCarProto)
+    object MirrorState {
+        const val STOP_MIRROR = 0
+        const val DISCONNECT_LINK = 1
+        const val GO_TO_DESKTOP = 2
+        const val BACK_TO_FOREGROUND = 3
+    }
+
+    // NotifySwitchDayOrNight.Mode (verified from 1.6.4 UCarProto)
+    object DayOrNightMode {
+        const val UNKNOWN = 0
+        const val DAY = 1
+        const val NIGHT = 2
+    }
+
+    // GetPortRequest.ServerType (verified from 1.6.4 UCarProto)
+    object PortServerType {
+        const val UNKNOWN = 0
+        const val SENSOR = 1
+        const val AUDIO = 2
+        const val UIBC = 3
+    }
+
+    // AppListChanged.AppListState (verified from 1.6.4 UCarProto)
+    object AppListState {
+        const val INSTALLED = 0
+        const val REMOVED = 1
+        const val UPDATED = 2
+        const val REORDERED = 3
     }
 
     // ChannelType ports (verified from vivo Jovi InCar 7.0.0.9 ChannelType.java)
@@ -358,4 +415,230 @@ object IccoaProto {
             writeInt32Force(3, castChannelId)
         }.toByteArray()
     }
+
+    /** Decode `NotifyMusicInfo` (method 10) per `ucar.proto`. */
+    fun decodeMusicInfo(bytes: ByteArray): MusicSnapshot {
+        var artist = ""
+        var album = ""
+        var lyrics = ""
+        var durationMs = 0L
+        var title = ""
+        var currentTimeMs = 0
+        var isFavorite = false
+        var isPlaying = false
+        var coverBitmap: ByteArray? = null
+        var appId = 0
+        var mediaId = ""
+        for (f in ProtoWire.readFields(bytes)) {
+            when (f.number) {
+                1 -> artist = f.bytes.toString(Charsets.UTF_8)
+                2 -> album = f.bytes.toString(Charsets.UTF_8)
+                4 -> lyrics = f.bytes.toString(Charsets.UTF_8)
+                5 -> durationMs = f.varint
+                6 -> title = f.bytes.toString(Charsets.UTF_8)
+                10 -> currentTimeMs = f.varint.toInt()
+                11 -> isFavorite = f.varint != 0L
+                12 -> isPlaying = f.varint != 0L
+                13 -> if (f.bytes.isNotEmpty()) coverBitmap = f.bytes
+                14 -> appId = f.varint.toInt()
+                15 -> mediaId = f.bytes.toString(Charsets.UTF_8)
+            }
+        }
+        return MusicSnapshot(
+            title = title,
+            artist = artist,
+            album = album,
+            lyrics = lyrics,
+            durationMs = durationMs,
+            currentTimeMs = currentTimeMs,
+            isFavorite = isFavorite,
+            isPlaying = isPlaying,
+            coverArt = coverBitmap,
+            appId = appId,
+            mediaId = mediaId,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+    }
+
+    /** Encode `NotifyCarToBackground` (method 5) per `ucar.proto`. */
+    fun encodeNotifyCarToBackground(
+        castChannelId: Int = Ports.RTSP_PRIMARY,
+        compat10: Boolean = false,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeVarintField(1, timestampMs)
+        if (!compat10) {
+            writeInt32Force(2, castChannelId)
+        }
+    }.toByteArray()
+
+    /** Encode `PauseCast` (method 41) per `ucar.proto`. */
+    fun encodePauseCast(
+        castChannelId: Int = Ports.RTSP_PRIMARY,
+        compat10: Boolean = false,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeVarintField(1, timestampMs)
+        if (!compat10) {
+            writeInt32Force(2, castChannelId)
+        }
+    }.toByteArray()
+
+    /** Encode `Gps` (SensorIndex field 1) per `ucar.proto`. */
+    fun encodeSensorGps(
+        altitude: Double = 0.0,
+        latitude: Double,
+        longitude: Double,
+        speedKmh: Int = 0,
+        headingDeg: Int = 0,
+        satsUsed: Int = 0,
+        satsVisible: Int = 0,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeDouble(1, altitude)
+        writeDouble(2, latitude)
+        writeDouble(3, longitude)
+        writeInt32(6, speedKmh.coerceAtLeast(0))
+        writeInt32(7, headingDeg.coerceIn(0, 359))
+        writeInt32(8, satsUsed.coerceAtLeast(0))
+        writeInt32(9, satsVisible.coerceAtLeast(0))
+        writeVarintField(10, timestampMs)
+    }.toByteArray()
+
+    /** Encode `Lights` (SensorIndex field 2) per `ucar.proto`. */
+    fun encodeSensorLights(
+        lowBeamOn: Boolean,
+        highBeamOn: Boolean = false,
+        clearanceLampOn: Boolean = false,
+        backupLampOn: Boolean = false,
+        stopLampOn: Boolean = false,
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeBool(1, lowBeamOn)
+        writeBool(2, highBeamOn)
+        writeBool(3, clearanceLampOn)
+        writeBool(4, backupLampOn)
+        writeBool(5, stopLampOn)
+    }.toByteArray()
+
+    /** Encode `GearInfo` (SensorIndex field 6) per `ucar.proto`. */
+    fun encodeSensorGearInfo(
+        gearState: Int,
+        speedKmh: Int = 0,
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeInt32Force(1, gearState)
+        writeInt32(2, speedKmh.coerceAtLeast(0))
+    }.toByteArray()
+
+    /** Encode `LightSensorInfo` (SensorIndex field 7) per `ucar.proto`. */
+    fun encodeSensorLightInfo(
+        currentLux: Double,
+        minLux: Double = 0.0,
+        maxLux: Double = 100000.0,
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeDoubleForce(1, maxLux)
+        writeDoubleForce(2, minLux)
+        writeDoubleForce(3, currentLux.coerceAtLeast(0.0))
+    }.toByteArray()
+
+    // ===================== ICCOA 1.x (1.0 / 1.5 / 1.6.4) helpers =====================
+
+    data class BluetoothMacInfoMsg(
+        val opType: Int = 0, // 0=ADD, 1=DELETE
+        val btMac: String = "",
+        val origBtMac: String = "",
+    )
+
+    data class AppListChangedMsg(
+        val appIds: List<Int> = emptyList(),
+        val state: Int = 0,
+    )
+
+    fun decodeGetPortRequest(bytes: ByteArray): Int =
+        ProtoWire.readFields(bytes).firstOrNull { it.number == 1 }?.varint?.toInt() ?: 0
+
+    fun encodeGetPortResponse(success: Boolean, port: Int): ByteArray =
+        ProtoWire.Writer().apply {
+            writeInt32Force(1, if (success) 1 else 2) // 1=SUCCESS, 2=FAILURE
+            if (success && port > 0) {
+                writeInt32Force(2, port)
+            }
+        }.toByteArray()
+
+    fun decodeNotifyMirrorState(bytes: ByteArray): Int =
+        ProtoWire.readFields(bytes).firstOrNull { it.number == 1 }?.varint?.toInt() ?: -1
+
+    fun decodeNotifyPhoneState(bytes: ByteArray): PhoneStateSnapshot {
+        var cs = 0
+        var locked = false
+        var voip = false
+        var vr = false
+        var lowPower = false
+        var overheat = false
+        for (f in ProtoWire.readFields(bytes)) {
+            when (f.number) {
+                1 -> cs = f.varint.toInt()
+                2 -> locked = f.varint != 0L
+                3 -> voip = f.varint != 0L
+                4 -> vr = f.varint != 0L
+                5 -> lowPower = f.varint != 0L
+                6 -> overheat = f.varint != 0L
+            }
+        }
+        return PhoneStateSnapshot(
+            callState = cs,
+            isScreenLocked = locked,
+            isWechatQqCall = voip,
+            isVoiceAssistantActive = vr,
+            isLowPower = lowPower,
+            isOverheat = overheat,
+        )
+    }
+
+    fun decodeBluetoothMacInfo(bytes: ByteArray): BluetoothMacInfoMsg {
+        var op = 0
+        var mac = ""
+        var origMac = ""
+        for (f in ProtoWire.readFields(bytes)) {
+            when (f.number) {
+                1 -> op = f.varint.toInt()
+                2 -> mac = f.bytes.toString(Charsets.UTF_8)
+                3 -> origMac = f.bytes.toString(Charsets.UTF_8)
+            }
+        }
+        return BluetoothMacInfoMsg(op, mac, origMac)
+    }
+
+    fun decodeAppListChanged(bytes: ByteArray): AppListChangedMsg {
+        val ids = ArrayList<Int>()
+        var state = 0
+        for (f in ProtoWire.readFields(bytes)) {
+            when (f.number) {
+                1 -> if (f.wireType == ProtoWire.WIRE_VARINT) {
+                    ids += f.varint.toInt()
+                } else if (f.wireType == ProtoWire.WIRE_LEN) {
+                    // Packed repeated int32
+                    var pos = 0
+                    val raw = f.bytes
+                    while (pos < raw.size) {
+                        var res = 0
+                        var shift = 0
+                        while (pos < raw.size && shift < 32) {
+                            val b = raw[pos++].toInt()
+                            res = res or ((b and 0x7F) shl shift)
+                            if ((b and 0x80) == 0) break
+                            shift += 7
+                        }
+                        ids += res
+                    }
+                }
+                2 -> state = f.varint.toInt()
+            }
+        }
+        return AppListChangedMsg(ids, state)
+    }
+
+    fun encodeNotifySwitchDayOrNight(isNight: Boolean): ByteArray =
+        ProtoWire.Writer().apply {
+            writeInt32Force(1, if (isNight) DayOrNightMode.NIGHT else DayOrNightMode.DAY)
+        }.toByteArray()
 }

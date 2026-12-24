@@ -76,7 +76,7 @@ class CarLinkManager(
         rtpPort = IccoaProto.Ports.RTP_PRIMARY,
         displayDpi = 240,
         fusionSupportedProvider = {
-            !prefs.protocolCompat10 &&
+            !sessionServer.sessionCompat1x &&
                 (sessionServer.lastPhoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) != 0
         },
         useTcpRtpProvider = {
@@ -195,11 +195,14 @@ class CarLinkManager(
             FusionAppsProvider.notifyUpdated(context, connected = sessionActive, appCount = fusionApps.size)
         },
         onPhoneBleConnected = { mac ->
-            updateState { copy(phase = LinkPhase.CONNECTING, statusDetail = "BLE 握手成功 ($mac)，等待 2.4G 接入") }
+            updateState { copy(phase = LinkPhase.CONNECTING, statusDetail = "BLE 握手成功 ($mac)，等待 ${currentBandLabel()} 接入") }
         },
         wifiInfoProvider = { mfg -> wifi24g.buildBleConnectionJson(prefs.carName, mfg) },
         carNameProvider = { prefs.carName },
-        protocolCompat10Provider = { prefs.protocolCompat10 },
+        // Scheme B (verified against vivo Jovi InCar classes5.dex): always advertise ver=1.5 / 17B
+        // so both 1.x phones (Xiaomi/OPPO) and 2.0 phones (vivo) discover immediately, then
+        // auto-negotiate 2.0 dual-stream vs 1.x single-stream in AUTH_REQUEST by phoneModes.
+        protocolCompat10Provider = { true },
     )
 
     private lateinit var sessionServer: IccoaSessionServer
@@ -228,7 +231,7 @@ class CarLinkManager(
             }
             bleServer.pauseForActiveSession()
             primarySink.connectToPhoneRtsp(phoneIp, forceReconnect = true)
-            val fusionActive = !prefs.protocolCompat10 &&
+            val fusionActive = !sessionServer.sessionCompat1x &&
                 (sessionServer.lastPhoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) != 0
             if (fusionActive && prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
                 vivoDualSwapActive = true
@@ -241,6 +244,9 @@ class CarLinkManager(
                 if (fusionActive) {
                     appendLog("Vivo 方案 3 (FUSION_APPS_CLUSTER_MAP) 认证生效: 中控(7236) + 导航时仪表(7246)")
                     clusterController?.setMode(ClusterMapMode.VIDEO_MAP)
+                } else {
+                    appendLog("ICCOA 1.x 会话 -> 默认锁定方案 2（单流 + 仪表导航卡），禁止切换到方案 3")
+                    clusterController?.setMode(ClusterMapMode.NAVI_CARD)
                 }
             }
             updateState {
@@ -259,6 +265,7 @@ class CarLinkManager(
             if (!fusionActive) {
                 appendLog("Legacy ICCOA 1.x mode (phoneModes=0x${Integer.toHexString(sessionServer.lastPhoneWorkModes)}) -> single-stream + Cluster Card fallback")
             }
+            startSensorReporter()
             FusionAppsProvider.notifyUpdated(context, connected = true, appCount = fusionApps.size)
             mainHandler.post { listeners.forEach { it.onSessionReadyForProjection() } }
         },
@@ -310,7 +317,7 @@ class CarLinkManager(
             // In ICCOA 2.0/3.0 vivo dual-stream (phoneModes & 2048):
             // - 方案 2 (CAR_LAUNCHER_NAVI_CARD): ch=7246 -> Center Jovi车载桌面, Cluster -> Lynk&Co Navi Card
             // - 方案 3 (FUSION_APPS_CLUSTER_MAP): ch=7236 -> Center Fusion Apps, ch=7246 -> Cluster independent AMap
-            if (!prefs.protocolCompat10 &&
+            if (!sessionServer.sessionCompat1x &&
                 (sessionServer.lastPhoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) != 0
             ) {
                 val carLauncherApp = apps.firstOrNull { it.appId == 12 || it.label.contains("智能车载") || it.packageName == "com.vivo.carlauncher" }
@@ -423,6 +430,17 @@ class CarLinkManager(
             val merged = state.navi.mergeWith(navi)
             updateState { copy(navi = merged) }
             clusterController?.onNavigationUpdated(merged)
+        },
+        onMusicReceived = { music ->
+            val merged = state.music.mergeWith(music)
+            updateState { copy(music = merged) }
+            clusterController?.onMusicUpdated(merged)
+        },
+        onPhoneStateReceived = { ps ->
+            updateState { copy(phoneState = ps) }
+        },
+        onMirrorStateChanged = { mirrorState ->
+            updateState { copy(mirrorState = mirrorState) }
         },
         onAudioStateChanged = { audioType, st ->
             // Jovi InCar does not emit NOTIFY_NAVIGATION_INFO when AMap is started on the phone screen
@@ -564,6 +582,23 @@ class CarLinkManager(
     private var lastScheme2InvokeMs = 0L
     @Volatile
     private var carLauncherTeardownUntilMs = 0L
+    @Volatile
+    private var centerProjectionBackgrounded = false
+    @Volatile
+    private var lastReportedNightMode: Boolean? = null
+    @Volatile
+    private var lastReportedGear: Int = -1
+    @Volatile
+    private var lastReportedSpeedKmh: Int = -1
+    @Volatile
+    private var lastReportedGpsTimeMs: Long = 0L
+    private val sensorReportTask = object : Runnable {
+        override fun run() {
+            if (!sessionActive) return
+            reportVehicleSensorsOnce()
+            mainHandler.postDelayed(this, SENSOR_REPORT_INTERVAL_MS)
+        }
+    }
     private val mapStateLock = Any()
     private val mapChannelState = ConcurrentHashMap<Int, Int>()
     private val mapChannelAppId = ConcurrentHashMap<Int, Int>()
@@ -629,13 +664,34 @@ class CarLinkManager(
         appendLine(prefs.diagnosticDump())
         appendLine("===== BLE =====")
         appendLine(bleServer.diagnosticSnapshot())
-        appendLine("===== Wi-Fi / 2.4G transport =====")
+        appendLine("===== Wi-Fi / ${currentBandLabel()} transport =====")
         appendLine(wifi24g.diagnosticSnapshot())
         appendLine("===== ICCOA session server =====")
         appendLine(sessionServer.diagnosticSnapshot())
         appendLine()
         appendLine("===== Recent app log =====")
         appendLine(snapshotLogs().takeLast(120).joinToString("\n"))
+    }
+
+    fun isSessionActive(): Boolean = sessionActive
+
+    fun isDualStreamSession(): Boolean = !sessionServer.sessionCompat1x
+
+    fun supportsCenterFusionApps(): Boolean =
+        sessionActive && IccoaSessionServer.supportsCenterFusionApps(sessionServer.lastPhoneWorkModes)
+
+    fun effectiveVivoDesktopMode(): VivoDesktopMode = if (sessionActive) {
+        IccoaSessionServer.resolveEffectiveDesktopMode(
+            sessionCompat1x = sessionServer.sessionCompat1x,
+            preferred = prefs.vivoDesktopMode,
+        )
+    } else {
+        prefs.vivoDesktopMode
+    }
+
+    fun currentBandLabel(): String {
+        val ch = if (wifi24g.channel > 0) wifi24g.channel else prefs.wifi24gChannel
+        return Wifi24gTransport.bandLabelForChannel(ch)
     }
 
     fun ensureStarted() {
@@ -648,7 +704,7 @@ class CarLinkManager(
                 statusDetail = "正在启动纯自研 ICCOA 2.0 双路流引擎…",
             )
         }
-        appendLog("Starting pure Kotlin ICCOA 2.0 stack (2.4G mode=${prefs.wirelessMode.name}, ch=${prefs.wifi24gChannel})")
+        appendLog("Starting pure Kotlin ICCOA 2.0 stack (${currentBandLabel()} mode=${prefs.wirelessMode.name}, ch=${prefs.wifi24gChannel})")
         wifi24g.setupTransport(prefs.carName, prefs.wirelessMode, prefs.wifi24gChannel)
         sessionServer.start()
         primarySink.start()
@@ -676,6 +732,8 @@ class CarLinkManager(
         if (!started) return
         started = false
         sessionActive = false
+        stopSensorReporter()
+        centerProjectionBackgrounded = false
         bleServer.stop()
         sessionServer.stop()
         primarySink.stop()
@@ -698,19 +756,26 @@ class CarLinkManager(
      * Runtime live switch between Scheme 2 (vivo智能车载桌面 + 仪表导航卡)
      * and Scheme 3 (融合应用桌面 + 仪表独立高德地图) without disconnecting.
      */
-    fun setVivoDesktopMode(mode: VivoDesktopMode) {
+    fun setVivoDesktopMode(mode: VivoDesktopMode): Boolean {
+        if (sessionActive && sessionServer.sessionCompat1x && mode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP) {
+            appendLog("ICCOA 1.x 协议不支持方案 3（双流融合应用），保持方案 2")
+            clusterController?.setMode(ClusterMapMode.NAVI_CARD)
+            updateState { copy(scheme3Active = false) }
+            mainHandler.post { listeners.forEach { it.onFusionAppsUpdated(fusionApps) } }
+            return false
+        }
         prefs.vivoDesktopMode = mode
         appendLog("Vivo dual-stream mode -> ${mode.label}")
         if (!sessionActive) {
             mainHandler.post { listeners.forEach { it.onFusionAppsUpdated(fusionApps) } }
-            return
+            return true
         }
-        val isVivoDual = !prefs.protocolCompat10 &&
+        val isVivoDual = !sessionServer.sessionCompat1x &&
             (sessionServer.lastPhoneWorkModes == 0 ||
                 (sessionServer.lastPhoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) != 0)
         if (!isVivoDual) {
             mainHandler.post { listeners.forEach { it.onFusionAppsUpdated(fusionApps) } }
-            return
+            return false
         }
         val isNavigating = prefs.clusterEnabled && state.navi.navigating
         if (mode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
@@ -818,6 +883,7 @@ class CarLinkManager(
         }
         FusionAppsProvider.notifyUpdated(context, connected = sessionActive, appCount = fusionApps.size)
         mainHandler.post { listeners.forEach { it.onFusionAppsUpdated(fusionApps) } }
+        return true
     }
 
     private fun isMapPackageName(pkg: String): Boolean =
@@ -1325,28 +1391,123 @@ class CarLinkManager(
      * seamlessly migrate the live AMap instance onto the instrument cluster ch=7246 (VIDEO_MAP)
      * without killing navigation.
      */
-    fun onCenterProjectionBackgrounded() {
-        if (!sessionActive || vivoDualSwapActive) return
-        if (prefs.vivoDesktopMode != VivoDesktopMode.FUSION_APPS_CLUSTER_MAP || !prefs.clusterEnabled) return
-        val navigating = state.navi.navigating || clusterController?.isProjectionActive() == true
-        if (!navigating || !isMapActiveOnCenter()) return
+    fun onCenterProjectionForegrounded() {
+        if (!centerProjectionBackgrounded) return
+        centerProjectionBackgrounded = false
+        if (!sessionActive) return
+        val ch = if (vivoDualSwapActive) activeSecondaryPort else IccoaProto.Ports.RTSP_PRIMARY
+        appendLog("ProjectionActivity foregrounded -> NotifyCarToForeground(ch=$ch)")
+        sessionServer.sendNotifyCarToForeground(ch)
+    }
 
-        synchronized(mapStateLock) {
-            mapChannelState.remove(IccoaProto.Ports.RTSP_PRIMARY)
-            mapChannelAppId.remove(IccoaProto.Ports.RTSP_PRIMARY)
-            mapChannelPkg.remove(IccoaProto.Ports.RTSP_PRIMARY)
-        }
-        synchronized(channelAppLock) {
-            if (isMapPackageName(channelActiveAppPkg[IccoaProto.Ports.RTSP_PRIMARY].orEmpty())) {
-                channelActiveAppId.remove(IccoaProto.Ports.RTSP_PRIMARY)
-                channelActiveAppPkg.remove(IccoaProto.Ports.RTSP_PRIMARY)
+    fun onCenterProjectionBackgrounded() {
+        if (!sessionActive) return
+        if (!vivoDualSwapActive &&
+            prefs.vivoDesktopMode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP &&
+            prefs.clusterEnabled
+        ) {
+            val navigating = state.navi.navigating || clusterController?.isProjectionActive() == true
+            if (navigating && isMapActiveOnCenter()) {
+                synchronized(mapStateLock) {
+                    mapChannelState.remove(IccoaProto.Ports.RTSP_PRIMARY)
+                    mapChannelAppId.remove(IccoaProto.Ports.RTSP_PRIMARY)
+                    mapChannelPkg.remove(IccoaProto.Ports.RTSP_PRIMARY)
+                }
+                synchronized(channelAppLock) {
+                    if (isMapPackageName(channelActiveAppPkg[IccoaProto.Ports.RTSP_PRIMARY].orEmpty())) {
+                        channelActiveAppId.remove(IccoaProto.Ports.RTSP_PRIMARY)
+                        channelActiveAppPkg.remove(IccoaProto.Ports.RTSP_PRIMARY)
+                    }
+                }
+                updateState { copy(centerAppPkg = "") }
+                appendLog("ProjectionActivity backgrounded while navigating -> migrating live AMap to cluster VIDEO_MAP (ch=7246)")
+                clusterController?.setMode(ClusterMapMode.VIDEO_MAP)
+                if (clusterController?.isProjectionActive() != true) {
+                    clusterController?.enableClusterProjection("CarLink 退后台：高德自动切至仪表副屏")
+                }
+                return
+            }
+            if (clusterController?.isProjectionActive() == true && prefs.clusterMapMode == ClusterMapMode.VIDEO_MAP) {
+                centerProjectionBackgrounded = true
+                sessionServer.sendNotifyCarToBackground(IccoaProto.Ports.RTSP_PRIMARY)
+                return
             }
         }
-        updateState { copy(centerAppPkg = "") }
-        appendLog("ProjectionActivity backgrounded while navigating -> migrating live AMap to cluster VIDEO_MAP (ch=7246)")
-        clusterController?.setMode(ClusterMapMode.VIDEO_MAP)
-        if (clusterController?.isProjectionActive() != true) {
-            clusterController?.enableClusterProjection("CarLink 退后台：高德自动切至仪表副屏")
+        centerProjectionBackgrounded = true
+        val ch = if (vivoDualSwapActive) activeSecondaryPort else IccoaProto.Ports.RTSP_PRIMARY
+        appendLog("ProjectionActivity backgrounded -> NotifyCarToBackground + PauseCast (ch=$ch)")
+        sessionServer.sendNotifyCarToBackground(ch)
+        sessionServer.sendPauseCast(ch)
+    }
+
+    private fun startSensorReporter() {
+        stopSensorReporter()
+        lastReportedNightMode = null
+        lastReportedGear = -1
+        lastReportedSpeedKmh = -1
+        lastReportedGpsTimeMs = 0L
+        mainHandler.postDelayed(sensorReportTask, 800L)
+    }
+
+    private fun stopSensorReporter() {
+        mainHandler.removeCallbacks(sensorReportTask)
+    }
+
+    private fun isNightModeActive(): Boolean = when (prefs.nightMode) {
+        2 -> true
+        1 -> false
+        else -> {
+            val mask = context.resources.configuration.uiMode and
+                android.content.res.Configuration.UI_MODE_NIGHT_MASK
+            mask == android.content.res.Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+
+    @Suppress("MissingPermission")
+    private fun reportVehicleSensorsOnce() {
+        if (!sessionActive || !sessionServer.isSensorConnected()) return
+
+        val isNight = isNightModeActive()
+        if (lastReportedNightMode != isNight) {
+            lastReportedNightMode = isNight
+            sessionServer.sendNotifySwitchDayOrNight(isNight = isNight)
+            sessionServer.sendSensorDayNight(isNight = isNight, backupLampOn = false)
+            appendLog("SENSOR/CTRL TX dayNight=${if (isNight) "NIGHT" else "DAY"}")
+        }
+
+        val telemetry = clusterController?.getLatestTelemetry()
+        val speedKmh = telemetry?.speedKmh?.toInt()?.coerceIn(0, 260) ?: 0
+        val gear = if (speedKmh > 0) IccoaProto.GearState.DRIVE else IccoaProto.GearState.UNKNOWN
+        if (gear != lastReportedGear || kotlin.math.abs(speedKmh - lastReportedSpeedKmh) >= 2) {
+            lastReportedGear = gear
+            lastReportedSpeedKmh = speedKmh
+            sessionServer.sendSensorGear(gearState = gear, speedKmh = speedKmh)
+        }
+
+        val hasFine = context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        val hasCoarse = context.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return
+        try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager ?: return
+            val loc = (if (hasFine) lm.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER) else null)
+                ?: lm.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
+                ?: return
+            if (loc.time > lastReportedGpsTimeMs || (System.currentTimeMillis() - lastReportedGpsTimeMs) >= 5000L) {
+                lastReportedGpsTimeMs = if (loc.time > 0L) loc.time else System.currentTimeMillis()
+                val gpsSpeedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).toInt().coerceIn(0, 260) else speedKmh
+                val heading = if (loc.hasBearing()) loc.bearing.toInt().coerceIn(0, 359) else 0
+                sessionServer.sendSensorGps(
+                    altitude = if (loc.hasAltitude()) loc.altitude else 0.0,
+                    latitude = loc.latitude,
+                    longitude = loc.longitude,
+                    speedKmh = gpsSpeedKmh,
+                    headingDeg = heading,
+                    timestampMs = lastReportedGpsTimeMs,
+                )
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -1421,7 +1582,7 @@ class CarLinkManager(
             centerH = height
         }
         applySinkSurfaces()
-        if (surface != null && surface.isValid && sessionActive && prefs.protocolCompat10 && state.phase == LinkPhase.CASTING) {
+        if (surface != null && surface.isValid && sessionActive && sessionServer.sessionCompat1x && state.phase == LinkPhase.CASTING) {
             sessionServer.sendNotifyCarToForeground(IccoaProto.Ports.RTSP_PRIMARY)
         }
     }
@@ -1637,6 +1798,8 @@ class CarLinkManager(
     private fun onSessionEnded(reason: String) {
         appendLog("Session ended: $reason")
         sessionActive = false
+        stopSensorReporter()
+        centerProjectionBackgrounded = false
         decodedVideoW = 0
         decodedVideoH = 0
         decodedSecondaryW = 0
@@ -1678,6 +1841,9 @@ class CarLinkManager(
                 activeMapApp = false,
                 activeAppName = "",
                 videoTarget = VideoTarget.CENTER,
+                music = MusicSnapshot(),
+                phoneState = PhoneStateSnapshot(),
+                mirrorState = -1,
                 statusDetail = reason,
             )
         }
@@ -1717,13 +1883,13 @@ class CarLinkManager(
             supportP2p = prefs.wirelessMode != WirelessMode.SOFTAP_ONLY,
             supportSoftAp = prefs.wirelessMode != WirelessMode.P2P_ONLY,
             defaultChannel = prefs.wifi24gChannel,
-            sdkVersion = if (prefs.protocolCompat10) "v1.5.3-202312071948-d8ad20b" else "2.0.0-lynkco-820a",
-            workModes = if (prefs.protocolCompat10) {
+            sdkVersion = if (sessionServer.sessionCompat1x) "v1.5.3-202312071948-d8ad20b" else "2.0.0-lynkco-820a",
+            workModes = if (sessionServer.sessionCompat1x) {
                 IccoaProto.WorkModes.NORMAL_CAST
             } else {
                 IccoaProto.WorkModes.LYNKCO_DUAL_STREAM_DEFAULT
             },
-            supportLowLatencyDecodingMode = !prefs.protocolCompat10,
+            supportLowLatencyDecodingMode = !sessionServer.sessionCompat1x,
             realDpi = prefs.dpi,
         )
     }
@@ -1796,6 +1962,7 @@ class CarLinkManager(
     companion object {
         private const val TAG = "LynkcoCarLink20"
         private const val MAX_LOG_LINES = 2000
+        private const val SENSOR_REPORT_INTERVAL_MS = 2000L
 
         /**
          * Xiaomi CarWith's native `libmicastcore.so` (`RTPSender::queueTSPackets`) asserts

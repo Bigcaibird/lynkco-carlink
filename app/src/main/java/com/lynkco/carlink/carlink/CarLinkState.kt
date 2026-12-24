@@ -4,7 +4,7 @@ enum class LinkPhase(val label: String) {
     IDLE("未启动"),
     INITIALIZING("正在初始化 SDK…"),
     ADVERTISING("等待手机连接（BLE 广播中）"),
-    CONNECTING("正在建立 2.4G 无线通道…"),
+    CONNECTING("正在建立无线通道…"),
     CONNECTED("已连接"),
     CASTING("投屏进行中"),
     ERROR("初始化/连接异常")
@@ -57,6 +57,56 @@ data class NaviSnapshot(
     }
 }
 
+data class MusicSnapshot(
+    val title: String = "",
+    val artist: String = "",
+    val album: String = "",
+    val lyrics: String = "",
+    val durationMs: Long = 0L,
+    val currentTimeMs: Int = 0,
+    val isFavorite: Boolean = false,
+    val isPlaying: Boolean = false,
+    val coverArt: ByteArray? = null,
+    val appId: Int = 0,
+    val mediaId: String = "",
+    val updatedAtMs: Long = 0L,
+) {
+    /**
+     * Merge incremental NOTIFY_MUSIC_INFO frames:
+     * - `appId == -1` indicates media session destroyed per `ucar.proto`.
+     * - Progress/play-state-only ticks preserve existing title/artist/cover/lyrics for the same track.
+     */
+    fun mergeWith(incoming: MusicSnapshot): MusicSnapshot {
+        if (incoming.appId == -1) return MusicSnapshot(updatedAtMs = incoming.updatedAtMs)
+        val hasIncrementalUpdate = incoming.isPlaying || incoming.currentTimeMs > 0 || incoming.lyrics.isNotBlank()
+        if (incoming.title.isBlank() && incoming.mediaId.isBlank() && !hasIncrementalUpdate) {
+            return MusicSnapshot(updatedAtMs = incoming.updatedAtMs)
+        }
+        val sameTrack = (incoming.mediaId.isNotBlank() && incoming.mediaId == mediaId) ||
+            (incoming.title.isNotBlank() && incoming.title == title) ||
+            (incoming.title.isBlank() && incoming.mediaId.isBlank() && title.isNotBlank())
+        return incoming.copy(
+            title = incoming.title.ifBlank { if (sameTrack) title else "" },
+            artist = incoming.artist.ifBlank { if (sameTrack) artist else "" },
+            album = incoming.album.ifBlank { if (sameTrack) album else "" },
+            lyrics = incoming.lyrics.ifBlank { if (sameTrack) lyrics else "" },
+            durationMs = if (incoming.durationMs > 0L) incoming.durationMs else if (sameTrack) durationMs else 0L,
+            coverArt = incoming.coverArt?.takeIf { it.isNotEmpty() } ?: if (sameTrack) coverArt else null,
+            mediaId = incoming.mediaId.ifBlank { if (sameTrack) mediaId else "" },
+            appId = if (incoming.appId > 0) incoming.appId else if (sameTrack) appId else 0,
+        )
+    }
+}
+
+data class PhoneStateSnapshot(
+    val callState: Int = 0,
+    val isScreenLocked: Boolean = false,
+    val isWechatQqCall: Boolean = false,
+    val isVoiceAssistantActive: Boolean = false,
+    val isLowPower: Boolean = false,
+    val isOverheat: Boolean = false,
+)
+
 data class CarLinkState(
     val phase: LinkPhase = LinkPhase.IDLE,
     val pinCode: String = "------",
@@ -69,6 +119,9 @@ data class CarLinkState(
     val clusterDisplayLabel: String = "未检测到副屏",
     val clusterDimActive: Boolean = false,
     val navi: NaviSnapshot = NaviSnapshot(),
+    val music: MusicSnapshot = MusicSnapshot(),
+    val phoneState: PhoneStateSnapshot = PhoneStateSnapshot(),
+    val mirrorState: Int = -1,
     val statusDetail: String = "点击下方或自动开始广播",
     val centerVideoRotation: Int = 0,
     val centerVideoW: Int = 0,

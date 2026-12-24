@@ -62,6 +62,7 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
     private lateinit var tvPhaseBadge: TextView
     private lateinit var tvStatusDetail: TextView
     private lateinit var tvVideoTarget: TextView
+    private lateinit var tvWirelessBandBadge: TextView
     private lateinit var tvModeSummary: TextView
 
     // Home actions
@@ -267,7 +268,16 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
         tvClusterDisplay.text = "副屏状态：${state.clusterDisplayLabel}"
         tvVideoTarget.text = "当前流向：${state.videoTarget.label}" +
             if (state.activeAppName.isNotEmpty()) " (${state.activeAppName})" else ""
-        tvDiagSummary.text = "状态: ${state.phase.label}  |  配对码: ${state.pinCode}  |  模式: ${app.prefs.vivoDesktopMode.label}  |  副屏: ${state.clusterDisplayLabel}"
+        tvWirelessBandBadge.text = app.carLinkManager.currentBandLabel()
+        tvDiagSummary.text = "状态: ${state.phase.label}  |  配对码: ${state.pinCode}  |  模式: ${app.carLinkManager.effectiveVivoDesktopMode().label}  |  副屏: ${state.clusterDisplayLabel}"
+        val scheme3Allowed = !app.carLinkManager.isSessionActive() || app.carLinkManager.isDualStreamSession()
+        val rbFusion = findViewById<RadioButton>(R.id.rbVivoFusionMap)
+        rbFusion.isEnabled = scheme3Allowed
+        rbFusion.alpha = if (scheme3Allowed) 1.0f else 0.45f
+        if (!scheme3Allowed && rbFusion.isChecked) {
+            findViewById<RadioButton>(R.id.rbVivoLauncherCard).isChecked = true
+        }
+        updateModeSummaryText()
 
         val active = app.clusterController.isProjectionActive()
         btnToggleCluster.text = if (active) "关闭仪表投地图" else "开启仪表投地图"
@@ -283,7 +293,13 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
     }
 
     private fun updateModeSummaryText() {
-        tvModeSummary.text = "当前互联模式：${app.prefs.vivoDesktopMode.label}"
+        val eff = app.carLinkManager.effectiveVivoDesktopMode()
+        val suffix = if (app.carLinkManager.isSessionActive() && !app.carLinkManager.isDualStreamSession()) {
+            "（1.x 协议已锁定方案 2）"
+        } else {
+            ""
+        }
+        tvModeSummary.text = "当前互联模式：${eff.label}$suffix"
     }
 
     private fun updateDayNightButtonLabel() {
@@ -347,6 +363,7 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
         tvPhaseBadge = findViewById(R.id.tvPhaseBadge)
         tvStatusDetail = findViewById(R.id.tvStatusDetail)
         tvVideoTarget = findViewById(R.id.tvVideoTarget)
+        tvWirelessBandBadge = findViewById(R.id.tvWirelessBandBadge)
         tvModeSummary = findViewById(R.id.tvModeSummary)
 
         btnRefreshPin = findViewById(R.id.btnRefreshPin)
@@ -538,6 +555,7 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
                 else -> 149
             }
             app.carLinkManager.updateWirelessConfig(channel = ch)
+            tvWirelessBandBadge.text = app.carLinkManager.currentBandLabel()
         }
 
         rgPrimaryFps.setOnCheckedChangeListener { _, checkedId ->
@@ -574,9 +592,13 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
             } else {
                 VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD
             }
-            app.carLinkManager.setVivoDesktopMode(mode)
+            val applied = app.carLinkManager.setVivoDesktopMode(mode)
+            if (!applied && mode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP) {
+                findViewById<RadioButton>(R.id.rbVivoLauncherCard).isChecked = true
+                Toast.makeText(this, "当前 1.x 协议手机仅支持方案 2，不支持切换到方案 3", Toast.LENGTH_SHORT).show()
+            }
             updateModeSummaryText()
-            if (mode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+            if (mode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD || !applied) {
                 findViewById<RadioButton>(R.id.rbClusterCard).isChecked = true
             } else {
                 findViewById<RadioButton>(R.id.rbClusterVideo).isChecked = true

@@ -29,9 +29,9 @@ enum class ClusterTheme(val label: String) {
 }
 
 enum class WirelessMode(val label: String) {
-    SOFTAP_ONLY("仅 2.4G 车机热点（推荐）"),
-    SOFTAP_AND_P2P("2.4G 热点 + P2P"),
-    P2P_ONLY("仅 2.4G Wi-Fi P2P");
+    SOFTAP_ONLY("仅车机热点（推荐）"),
+    SOFTAP_AND_P2P("车机热点 + P2P"),
+    P2P_ONLY("仅 Wi-Fi P2P");
 
     companion object {
         fun fromName(name: String?): WirelessMode =
@@ -54,8 +54,9 @@ enum class VivoDesktopMode(val label: String) {
 
 class CarLinkPrefs(context: Context) {
 
+    private val appContext: Context = context.applicationContext ?: context
     private val sp: SharedPreferences =
-        context.getSharedPreferences("lynkco_carlink_prefs", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("lynkco_carlink_prefs", Context.MODE_PRIVATE)
 
     var carName: String
         get() = sp.getString(KEY_CAR_NAME, "Lynk&Co 820A").orEmpty().ifBlank { "Lynk&Co 820A" }
@@ -127,11 +128,19 @@ class CarLinkPrefs(context: Context) {
         get() = sp.getBoolean(KEY_PROTOCOL_COMPAT_10, false)
         set(value) = sp.edit().putBoolean(KEY_PROTOCOL_COMPAT_10, value).apply()
 
-    /** 开机自启：车机上电/启动完成自动拉起服务与界面（默认关闭，允许用户开关） */
+    /** 开机自启：车机上电/启动完成自动拉起服务与界面（双写 DE 设备保护存储，兼容 FBE 加密车机） */
     var autoStartOnBoot: Boolean
         get() = sp.getBoolean(KEY_AUTO_START_ON_BOOT, false)
         set(value) {
             sp.edit().putBoolean(KEY_AUTO_START_ON_BOOT, value).commit()
+            try {
+                appContext.createDeviceProtectedStorageContext()
+                    .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_AUTO_START_ON_BOOT, value)
+                    .commit()
+            } catch (_: Throwable) {
+            }
         }
 
     /** vivo 2.0/3.0 双流布局模式（支持运行时即时切换） */
@@ -200,5 +209,27 @@ class CarLinkPrefs(context: Context) {
         private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
         private const val KEY_NIGHT_MODE = "night_mode"
         private const val KEY_IMMERSIVE_FULLSCREEN = "immersive_fullscreen"
+        private const val DE_PREFS_NAME = "lynkco_carlink_boot_de"
+
+        /**
+         * Read auto-start flag safely from Device Protected Storage (available during LOCKED_BOOT_COMPLETED)
+         * or fall back to Credential Encrypted SharedPreferences once unlocked.
+         */
+        fun readAutoStartSafely(context: Context): Boolean {
+            try {
+                val deSp = context.createDeviceProtectedStorageContext()
+                    .getSharedPreferences(DE_PREFS_NAME, Context.MODE_PRIVATE)
+                if (deSp.contains(KEY_AUTO_START_ON_BOOT)) {
+                    return deSp.getBoolean(KEY_AUTO_START_ON_BOOT, false)
+                }
+            } catch (_: Throwable) {
+            }
+            return try {
+                context.getSharedPreferences("lynkco_carlink_prefs", Context.MODE_PRIVATE)
+                    .getBoolean(KEY_AUTO_START_ON_BOOT, false)
+            } catch (_: Throwable) {
+                false
+            }
+        }
     }
 }

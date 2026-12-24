@@ -7,6 +7,7 @@ import android.os.Looper
 import android.view.Display
 import android.view.Surface
 import com.lynkco.carlink.carlink.CarLinkManager
+import com.lynkco.carlink.carlink.MusicSnapshot
 import com.lynkco.carlink.carlink.NaviSnapshot
 import com.lynkco.carlink.carlink.VideoTarget
 import com.lynkco.carlink.config.CarLinkPrefs
@@ -202,6 +203,12 @@ class ClusterMapController(
             disableClusterProjection()
         }
     }
+
+    fun onMusicUpdated(music: MusicSnapshot) {
+        telemetryBridge.injectPhoneMusic(music)
+    }
+
+    fun getLatestTelemetry(): ClusterTelemetryData = lastTelemetry
 
     /**
      * Manual toggle or AVD self-test trigger: requests DIM cluster projection and shows Presentation.

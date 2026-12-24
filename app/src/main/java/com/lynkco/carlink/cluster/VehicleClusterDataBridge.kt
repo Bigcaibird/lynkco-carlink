@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
+import com.lynkco.carlink.carlink.MusicSnapshot
 import java.lang.reflect.Proxy
 
 /**
@@ -65,8 +66,27 @@ class VehicleClusterDataBridge(
     private var workerHandler: Handler? = null
     @Volatile
     private var running = false
+    private val latestLock = Any()
     @Volatile
     private var latest = ClusterTelemetryData()
+    @Volatile
+    private var phoneMusicActive = false
+
+    private fun updateLatest(transform: (ClusterTelemetryData) -> ClusterTelemetryData) {
+        val next: ClusterTelemetryData
+        val changed: Boolean
+        synchronized(latestLock) {
+            val prev = latest
+            next = transform(prev)
+            changed = next != prev
+            if (changed) {
+                latest = next
+            }
+        }
+        if (changed) {
+            mainHandler.post { onUpdate(next) }
+        }
+    }
 
     private var carSignalMgr: Any? = null
     private var adaptCarHandle: Any? = null
@@ -93,15 +113,16 @@ class VehicleClusterDataBridge(
                 ?: intent.getStringExtra("lyrics")
                 ?: ""
             val playing = intent.getBooleanExtra("playing", true)
+            if (phoneMusicActive) return
             if (title.isNotBlank() || lyric.isNotBlank()) {
-                val next = latest.copy(
-                    mediaTitle = title.ifBlank { latest.mediaTitle },
-                    mediaArtist = artist.ifBlank { latest.mediaArtist },
-                    mediaLyric = lyric.ifBlank { latest.mediaLyric },
-                    mediaPlaying = playing,
-                )
-                latest = next
-                mainHandler.post { onUpdate(next) }
+                updateLatest { cur ->
+                    cur.copy(
+                        mediaTitle = title.ifBlank { cur.mediaTitle },
+                        mediaArtist = artist.ifBlank { cur.mediaArtist },
+                        mediaLyric = lyric.ifBlank { cur.mediaLyric },
+                        mediaPlaying = playing,
+                    )
+                }
             }
         }
     }
@@ -144,6 +165,21 @@ class VehicleClusterDataBridge(
         } catch (_: Throwable) {
         }
     }
+
+    /** Push phone-side ICCOA `NOTIFY_MUSIC_INFO` metadata directly to the cluster overlay. */
+    fun injectPhoneMusic(music: MusicSnapshot) {
+        phoneMusicActive = music.title.isNotBlank() || music.isPlaying
+        updateLatest { cur ->
+            cur.copy(
+                mediaTitle = music.title,
+                mediaArtist = music.artist,
+                mediaLyric = music.lyrics,
+                mediaPlaying = music.isPlaying,
+            )
+        }
+    }
+
+    fun getLatestTelemetry(): ClusterTelemetryData = latest
 
     private fun registerMediaReceiver() {
         val filter = IntentFilter().apply {
@@ -281,16 +317,14 @@ class VehicleClusterDataBridge(
                         val bar = stateObj?.let { readTpmsStateBar(it) }
                         if (bar != null) {
                             workerHandler?.post {
-                                val next = when (pos) {
-                                    TPMS_POS_FL -> latest.copy(tireFlBar = bar)
-                                    TPMS_POS_FR -> latest.copy(tireFrBar = bar)
-                                    TPMS_POS_RL -> latest.copy(tireRlBar = bar)
-                                    TPMS_POS_RR -> latest.copy(tireRrBar = bar)
-                                    else -> latest
-                                }
-                                if (next != latest) {
-                                    latest = next
-                                    mainHandler.post { onUpdate(next) }
+                                updateLatest { cur ->
+                                    when (pos) {
+                                        TPMS_POS_FL -> cur.copy(tireFlBar = bar)
+                                        TPMS_POS_FR -> cur.copy(tireFrBar = bar)
+                                        TPMS_POS_RL -> cur.copy(tireRlBar = bar)
+                                        TPMS_POS_RR -> cur.copy(tireRrBar = bar)
+                                        else -> cur
+                                    }
                                 }
                             }
                         }
@@ -312,15 +346,13 @@ class VehicleClusterDataBridge(
 
     private fun readTpmsAllIntoLatest(tpmsObj: Any) {
         val (fl, fr, rl, rr) = queryTpmsFourWheels(tpmsObj)
-        val next = latest.copy(
-            tireFlBar = fl ?: latest.tireFlBar,
-            tireFrBar = fr ?: latest.tireFrBar,
-            tireRlBar = rl ?: latest.tireRlBar,
-            tireRrBar = rr ?: latest.tireRrBar,
-        )
-        if (next != latest) {
-            latest = next
-            mainHandler.post { onUpdate(next) }
+        updateLatest { cur ->
+            cur.copy(
+                tireFlBar = fl ?: cur.tireFlBar,
+                tireFrBar = fr ?: cur.tireFrBar,
+                tireRlBar = rl ?: cur.tireRlBar,
+                tireRrBar = rr ?: cur.tireRrBar,
+            )
         }
     }
 
@@ -415,24 +447,22 @@ class VehicleClusterDataBridge(
             }
         }
 
-        val updated = latest.copy(
-            speedKmh = speedKmh,
-            doorFlOpen = flDoor,
-            doorFrOpen = frDoor,
-            doorRlOpen = rlDoor,
-            doorRrOpen = rrDoor,
-            hoodOpen = hood,
-            trunkOpen = trunk,
-            tireFlBar = tFl,
-            tireFrBar = tFr,
-            tireRlBar = tRl,
-            tireRrBar = tRr,
-            driverTempC = drvTemp,
-            passengerTempC = pasTemp,
-        )
-        if (updated != latest) {
-            latest = updated
-            mainHandler.post { onUpdate(updated) }
+        updateLatest { cur ->
+            cur.copy(
+                speedKmh = speedKmh,
+                doorFlOpen = flDoor,
+                doorFrOpen = frDoor,
+                doorRlOpen = rlDoor,
+                doorRrOpen = rrDoor,
+                hoodOpen = hood,
+                trunkOpen = trunk,
+                tireFlBar = tFl,
+                tireFrBar = tFr,
+                tireRlBar = tRl,
+                tireRrBar = tRr,
+                driverTempC = drvTemp,
+                passengerTempC = pasTemp,
+            )
         }
     }
 

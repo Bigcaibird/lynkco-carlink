@@ -35,6 +35,20 @@ object ProtoWire {
             writeVarintField(fieldNum, if (value) 1L else 0L)
         }
 
+        fun writeDouble(fieldNum: Int, value: Double) {
+            if (value == 0.0 || value.isNaN() || value.isInfinite()) return
+            writeDoubleForce(fieldNum, value)
+        }
+
+        fun writeDoubleForce(fieldNum: Int, value: Double) {
+            writeTag(fieldNum, WIRE_FIXED64)
+            var bits = java.lang.Double.doubleToRawLongBits(value)
+            for (i in 0 until 8) {
+                out.write((bits and 0xFFL).toInt())
+                bits = bits ushr 8
+            }
+        }
+
         fun writeBytes(fieldNum: Int, data: ByteArray) {
             if (data.isEmpty()) return
             writeTag(fieldNum, WIRE_LEN)
