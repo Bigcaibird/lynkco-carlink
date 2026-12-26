@@ -12,6 +12,7 @@ import android.view.WindowManager
 import com.lynkco.carlink.cluster.ClusterMapController
 import com.lynkco.carlink.config.CarLinkPrefs
 import com.lynkco.carlink.config.ClusterMapMode
+import com.lynkco.carlink.config.ClusterStreamSpec
 import com.lynkco.carlink.config.VivoDesktopMode
 import com.lynkco.carlink.config.WirelessMode
 import com.lynkco.carlink.diagnostics.DiagnosticLogger
@@ -20,6 +21,7 @@ import com.lynkco.carlink.protocol.BleBootstrapCrypto
 import com.lynkco.carlink.protocol.BleClientInfo
 import com.lynkco.carlink.protocol.BleDiscoveryServer
 import com.lynkco.carlink.protocol.CarIdentityPolicy
+import com.lynkco.carlink.protocol.HostapdRfHealthPolicy
 import com.lynkco.carlink.protocol.IccoaAudioPlayer
 import com.lynkco.carlink.protocol.IccoaCrypto
 import com.lynkco.carlink.protocol.IccoaProto
@@ -27,6 +29,8 @@ import com.lynkco.carlink.protocol.IccoaSessionServer
 import com.lynkco.carlink.protocol.PhoneVendor
 import com.lynkco.carlink.protocol.ReconnectBackoff
 import com.lynkco.carlink.protocol.ScreenSizePolicy
+import com.lynkco.carlink.protocol.SoftApDhcpFailoverPolicy
+import com.lynkco.carlink.protocol.SoftApDhcpResetPolicy
 import com.lynkco.carlink.protocol.UibcInputClient
 import com.lynkco.carlink.protocol.VendorCompatPolicy
 import com.lynkco.carlink.protocol.VideoStarvationPolicy
@@ -80,11 +84,17 @@ class CarLinkManager(
         onTransportReady = { type, readySsid, readyCh ->
             onWirelessTransportReady(type, readySsid, readyCh)
         },
+        onSoftApCycleFailed = { reason ->
+            onSoftApCycleFailed(reason)
+        },
     )
     private val uibcClient = UibcInputClient { appendLog(it) }
     private var dhcpWatchdogRunnable: Runnable? = null
+    private var softApStallWatchdogRunnable: Runnable? = null
     @Volatile
     private var dhcpBaselineLine: String? = null
+    @Volatile
+    private var consecutiveSoftApStalls: Int = 0
     private var delayedResumeBleRunnable: Runnable? = null
     @Volatile
     private var reconnectFailureStreak: Int = 0
@@ -137,6 +147,10 @@ class CarLinkManager(
                 decodedVideoH = vh
                 if (!vivoDualSwapActive) {
                     updateState { copy(centerVideoW = vw, centerVideoH = vh) }
+                } else if (isSwappedClusterMapActive()) {
+                    decodedSecondaryW = vw
+                    decodedSecondaryH = vh
+                    clusterController?.onClusterVideoRendering(vw, vh)
                 }
             }
         },
@@ -149,10 +163,18 @@ class CarLinkManager(
         channelId = 2,
         rtspPort = IccoaProto.Ports.RTSP_SECONDARY_CLUSTER,
         rtpPort = IccoaProto.Ports.RTP_SECONDARY_CLUSTER,
-        displayDpi = 160, // Lower DPI -> wider landscape map FOV on cluster; 240 when swapped to Center Jovi desktop
-        displayDpiProvider = { if (vivoDualSwapActive) 240 else 160 },
-        lowBandwidthClusterProvider = { !vivoDualSwapActive },
-        primaryFpsProvider = { prefs.fps },
+        displayDpi = 240,
+        displayDpiProvider = { if (vivoDualSwapActive) 240 else resolveActiveClusterStreamSpec().dpi },
+        lowBandwidthClusterProvider = { !vivoDualSwapActive && resolveActiveClusterStreamSpec().width <= 1280 },
+        clusterTargetSizeProvider = {
+            if (vivoDualSwapActive) {
+                1920 to 1080
+            } else {
+                val spec = resolveActiveClusterStreamSpec()
+                spec.width to spec.height
+            }
+        },
+        primaryFpsProvider = { if (vivoDualSwapActive) prefs.fps else resolveActiveClusterStreamSpec().fps },
         onLog = { appendLog(it) },
         onStreamState = { active ->
             if (active) {
@@ -173,10 +195,11 @@ class CarLinkManager(
                             if (clusterController?.isProjectionActive() != true && !state.navi.navigating) {
                                 return@postDelayed
                             }
+                            val spec = resolveActiveClusterStreamSpec()
                             launchMapOnChannel(
                                 app = discoveredMapApp,
-                                width = 1280,
-                                height = 480,
+                                width = spec.width,
+                                height = spec.height,
                                 targetCh = activeSecondaryPort,
                                 reason = "cluster sink ready",
                                 guard = {
@@ -316,13 +339,18 @@ class CarLinkManager(
         },
         onAuthenticated = { phoneIp ->
             portConflictHint = null
+            consecutiveSoftApStalls = 0
+            wifi24g.resetDeadRfRecoveryBudget()
+            wifi24g.resetDhcpResetBudget()
             cancelSoftApDhcpWatchdog()
             cancelDelayedBleResume()
             sessionActive = true
             sessionReachedAuth = true
             renderedAnyFrameInSession = false
             naviInfoSeenInSession = false
-            appendLog("Session authenticated: vendor=${currentPhoneVendor().displayName} tcpRtp=${VendorCompatPolicy.useTcpRtp(currentPhoneVendor())} ip=$phoneIp")
+            val vendor = currentPhoneVendor()
+            activeSecondaryPort = VendorCompatPolicy.defaultSecondaryRtspPort(vendor)
+            appendLog("Session authenticated: vendor=${vendor.displayName} tcpRtp=${VendorCompatPolicy.useTcpRtp(vendor)} secPort=$activeSecondaryPort ip=$phoneIp")
             if (!bleServer.lastReconnectZeroPin) {
                 saveLastPairedPin(bleServer.currentPin)
             }
@@ -330,16 +358,27 @@ class CarLinkManager(
             primarySink.connectToPhoneRtsp(phoneIp, forceReconnect = true)
             val fusionActive = !sessionServer.sessionCompat1x &&
                 (sessionServer.lastPhoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) != 0
-            if (fusionActive && prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+            val useVivoSwap = VendorCompatPolicy.usesVivoSecondaryLauncherSwap(vendor)
+            if (fusionActive && useVivoSwap &&
+                (prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD ||
+                    prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP)
+            ) {
                 vivoDualSwapActive = true
                 applySinkSurfaces()
-                appendLog("Vivo 方案 2 (CAR_LAUNCHER_NAVI_CARD) 认证生效: 待配置握手完成后请求副屏通道 ch=7246")
+                if (prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP) {
+                    appendLog("Vivo 不支持方案 4（Jovi 桌面独占高德单实例），已自动回退方案 2: 中控 Jovi 桌面($activeSecondaryPort) + 仪表导航卡")
+                } else {
+                    appendLog("Vivo 方案 2 (CAR_LAUNCHER_NAVI_CARD) 认证生效: 待配置握手完成后请求副屏通道 ch=$activeSecondaryPort")
+                }
                 clusterController?.setMode(ClusterMapMode.NAVI_CARD)
             } else {
                 vivoDualSwapActive = false
                 applySinkSurfaces()
-                if (fusionActive) {
-                    appendLog("Vivo 方案 3 (FUSION_APPS_CLUSTER_MAP) 认证生效: 中控(7236) + 导航时仪表(7246)")
+                if (fusionActive && prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+                    appendLog("${vendor.displayName} 方案 2 认证生效: 中控原生车载桌面(7236) + 仪表导航卡")
+                    clusterController?.setMode(ClusterMapMode.NAVI_CARD)
+                } else if (fusionActive) {
+                    appendLog("${vendor.displayName} ${prefs.vivoDesktopMode.label} 认证生效: 中控(7236) + 导航时仪表($activeSecondaryPort)")
                     clusterController?.setMode(ClusterMapMode.VIDEO_MAP)
                 } else {
                     appendLog("ICCOA 1.x 会话 -> 默认锁定方案 2（单流 + 仪表导航卡），禁止切换到方案 3")
@@ -351,7 +390,9 @@ class CarLinkManager(
                     phase = LinkPhase.CONNECTED,
                     peerDeviceId = phoneIp,
                     progress = 100,
-                    scheme3Active = fusionActive && !vivoDualSwapActive,
+                    scheme3Active = fusionActive &&
+                        !vivoDualSwapActive &&
+                        prefs.vivoDesktopMode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP,
                     statusDetail = if (fusionActive) {
                         "已通过 ICCOA 2.0 认证 ($phoneIp)"
                     } else {
@@ -359,6 +400,7 @@ class CarLinkManager(
                     },
                 )
             }
+            appListEmptyRetryCount = 0
             if (!fusionActive) {
                 appendLog("Legacy ICCOA 1.x mode (phoneModes=0x${Integer.toHexString(sessionServer.lastPhoneWorkModes)}) -> single-stream + Cluster Card fallback")
             }
@@ -368,9 +410,22 @@ class CarLinkManager(
         },
         onAppListReceived = { apps ->
             if (apps.isEmpty()) {
-                appendLog("Phone apps (0): ignoring empty pre-config AppList")
+                val retryIdx = appListEmptyRetryCount
+                if (sessionActive && retryIdx < APP_LIST_EMPTY_RETRY_DELAYS_MS.size) {
+                    appListEmptyRetryCount = retryIdx + 1
+                    val delayMs = APP_LIST_EMPTY_RETRY_DELAYS_MS[retryIdx]
+                    appendLog("Phone apps (0): empty pre-config AppList -> scheduling GetAppList retry #${retryIdx + 1} in ${delayMs}ms")
+                    mainHandler.postDelayed({
+                        if (sessionActive && fusionApps.isEmpty()) {
+                            sessionServer.sendGetAppList()
+                        }
+                    }, delayMs)
+                } else {
+                    appendLog("Phone apps (0): ignoring empty AppList (retries exhausted)")
+                }
                 return@IccoaSessionServer
             }
+            appListEmptyRetryCount = 0
             val preview = apps.take(14).joinToString(", ") { "${it.appId}:${it.label}(c=${it.category})" }
             appendLog("Phone apps (${apps.size}): $preview")
             val existingById = fusionApps.associateBy { it.appId }
@@ -417,16 +472,18 @@ class CarLinkManager(
             if (!sessionServer.sessionCompat1x &&
                 (sessionServer.lastPhoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) != 0
             ) {
+                val vendor = currentPhoneVendor()
+                val useVivoSwap = VendorCompatPolicy.usesVivoSecondaryLauncherSwap(vendor)
                 val carLauncherApp = apps.firstOrNull { it.appId == 12 || it.label.contains("智能车载") || it.packageName == "com.vivo.carlauncher" }
-                if (prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+                if ((prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD ||
+                        prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP) && useVivoSwap
+                ) {
                     if (!vivoDualSwapActive) {
                         vivoDualSwapActive = true
                         applySinkSurfaces()
                     }
                     updateState { copy(scheme3Active = false, centerVideoRotation = 0) }
-                    val launcherAppId = carLauncherApp?.appId ?: 12
-                    val launcherPkg = carLauncherApp?.packageName?.ifBlank { "com.vivo.carlauncher" } ?: "com.vivo.carlauncher"
-                    appendLog("Vivo 方案 2 active: ch=7246(vivo_car_screen) -> Center Jovi车载桌面, Cluster -> 导航卡")
+                    appendLog("Vivo 方案 2 active: ch=$activeSecondaryPort(vivo_car_screen) -> Center Jovi车载桌面, Cluster -> 导航卡")
                     if (clusterSink.isRtspConnected()) {
                         val now = System.currentTimeMillis()
                         if (now - lastScheme2InvokeMs > 3000L) {
@@ -435,11 +492,11 @@ class CarLinkManager(
                         }
                     } else if (!secondaryChannelGranted && !secondaryChannelRequested) {
                         secondaryChannelRequested = true
-                        sessionServer.sendRequestNewClusterChannel(IccoaProto.Ports.RTSP_SECONDARY_CLUSTER)
+                        sessionServer.sendRequestNewClusterChannel(activeSecondaryPort)
                     } else {
                         val phoneIp = state.peerDeviceId
                         if (phoneIp.isNotEmpty() && !clusterSink.isRtspConnected()) {
-                            clusterSink.connectToPhoneRtsp(phoneIp)
+                            clusterSink.connectToPhoneRtsp(phoneIp, portOverride = activeSecondaryPort)
                         }
                     }
                     clusterController?.setMode(ClusterMapMode.NAVI_CARD)
@@ -450,13 +507,52 @@ class CarLinkManager(
                     } else {
                         clusterController?.disableClusterProjection()
                     }
+                } else if (prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+                    if (vivoDualSwapActive) {
+                        vivoDualSwapActive = false
+                        applySinkSurfaces()
+                    }
+                    updateState { copy(scheme3Active = false) }
+                    clusterController?.setMode(ClusterMapMode.NAVI_CARD)
+                    if (prefs.clusterEnabled && prefs.autoRouteMapToCluster && state.navi.navigating) {
+                        if (clusterController?.isProjectionActive() != true) {
+                            clusterController?.enableClusterProjection("${vendor.displayName} 方案 2：导航中自动开启仪表导航卡")
+                        }
+                    } else {
+                        clusterController?.disableClusterProjection()
+                    }
+                } else if (prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP) {
+                    // Non-vivo 2.0 (e.g. OPPO Car+): native desktop already runs on ch=7236,
+                    // secondary channel (7237) hosts independent cluster map; never set scheme3Active=true.
+                    if (vivoDualSwapActive) {
+                        vivoDualSwapActive = false
+                        applySinkSurfaces()
+                    }
+                    updateState { copy(scheme3Active = false) }
+                    appendLog("${vendor.displayName} 方案 4 active: 中控原生桌面(7236) + 导航时仪表独立地图(ch=$activeSecondaryPort)")
+                    if (prefs.clusterEnabled && prefs.autoRouteMapToCluster) {
+                        mainHandler.postDelayed({
+                            if (sessionActive && !vivoDualSwapActive &&
+                                prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP
+                            ) {
+                                clusterController?.setMode(ClusterMapMode.VIDEO_MAP)
+                                if (state.navi.navigating) {
+                                    if (clusterController?.isProjectionActive() != true) {
+                                        clusterController?.enableClusterProjection("${vendor.displayName} 方案 4：导航中自动开启仪表地图")
+                                    }
+                                } else if (clusterController?.evaluateCruiseAutoOpen("${vendor.displayName} 方案 4 ${prefs.clusterAutoTrigger.label}") != true) {
+                                    clusterController?.disableClusterProjection()
+                                }
+                            }
+                        }, 500L)
+                    }
                 } else {
                     if (vivoDualSwapActive) {
                         vivoDualSwapActive = false
                         applySinkSurfaces()
                     }
                     updateState { copy(scheme3Active = true) }
-                    appendLog("Vivo 方案 3 active: 默认进入左侧手机镜像 + 右侧融合主页 (ch=7236)，导航时仪表高德 (ch=7246)")
+                    appendLog("${vendor.displayName} 方案 3 active: 融合应用主页(ch=7236)，导航时仪表高德(ch=$activeSecondaryPort)")
                     // Auto-launch 手机镜像 (id=10) as Scheme 3 default center screen when no app is active
                     if (state.centerAppPkg.isBlank()) {
                         val mirrorApp = sorted.firstOrNull { it.appId == 10 || it.label.contains("手机镜像") || it.packageName.contains("mirror") }
@@ -476,9 +572,9 @@ class CarLinkManager(
                                     if (clusterController?.isProjectionActive() != true) {
                                         clusterController?.enableClusterProjection("方案 3：导航中自动开启仪表高德")
                                     }
-                                } else {
+                                } else if (clusterController?.evaluateCruiseAutoOpen("方案 3 ${prefs.clusterAutoTrigger.label}") != true) {
                                     clusterController?.disableClusterProjection()
-                                    appendLog("方案 3 仪表已待命（未导航时副屏保持关闭，发起导航自动投高德）")
+                                    appendLog("方案 3 仪表已待命（${prefs.clusterAutoTrigger.label}触发时自动投高德）")
                                 }
                             }
                         }, 500L)
@@ -519,7 +615,7 @@ class CarLinkManager(
             appendLog("Phone opened SECRTSP:$secPort -> connecting cluster Sink ch=2 (will invoke MAP after M7 PLAY)")
             val phoneIp = state.peerDeviceId
             if (phoneIp.isNotEmpty()) {
-                clusterSink.connectToPhoneRtsp(phoneIp)
+                clusterSink.connectToPhoneRtsp(phoneIp, portOverride = secPort)
             }
         },
         onNavigationReceived = { navi ->
@@ -527,6 +623,7 @@ class CarLinkManager(
             val merged = state.navi.mergeWith(navi)
             updateState { copy(navi = merged) }
             clusterController?.onNavigationUpdated(merged)
+            FusionAppsProvider.notifyNavigationUpdated(context, merged)
         },
         onMusicReceived = { music ->
             val merged = state.music.mergeWith(music)
@@ -561,7 +658,7 @@ class CarLinkManager(
                     copy(
                         centerVideoRotation = rotation,
                         centerAppPkg = pkg,
-                        scheme3Active = true,
+                        scheme3Active = prefs.vivoDesktopMode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP,
                     )
                 }
             } else if (!vivoDualSwapActive && castChannelId == IccoaProto.Ports.RTSP_PRIMARY &&
@@ -598,9 +695,18 @@ class CarLinkManager(
             }
             val mapChannelPort = activeSecondaryPort
             if (vivoDualSwapActive) {
-                // In Scheme 2, ch=7246 (clusterSink) drives center Jovi CarLauncher; ch=7236 is detached
+                // In Scheme 2 / 4, ch=7246 (clusterSink) drives center Jovi CarLauncher.
+                // In Scheme 4, ch=7236 (primarySink) drives cluster MAP.
                 if (castChannelId == mapChannelPort && (st == 0 || st == 3)) {
                     clusterSink.requestIdrFrame()
+                } else if (isSwappedClusterMapActive() && castChannelId == IccoaProto.Ports.RTSP_PRIMARY) {
+                    if (st == 0 || st == 3) {
+                        clusterMapNeedsRecovery = false
+                        primarySink.requestIdrFrame()
+                    } else if (st == 1 || st == 4) {
+                        clusterMapNeedsRecovery = true
+                        appendLog("Scheme 4 Cluster MAP ($pkg) left ch=7236 (state=$st)")
+                    }
                 }
                 return@IccoaSessionServer
             }
@@ -676,7 +782,17 @@ class CarLinkManager(
     @Volatile
     private var vivoDualSwapActive = false
     @Volatile
+    private var lastSurfaceSwapState = false
+    @Volatile
+    private var appListEmptyRetryCount = 0
+    @Volatile
     private var lastScheme2InvokeMs = 0L
+
+    private fun isSwappedClusterMapActive(): Boolean = false
+
+    fun activeSecondaryRtspPort(): Int = activeSecondaryPort
+
+    fun isSwappedClusterMapMode(): Boolean = isSwappedClusterMapActive()
     @Volatile
     private var carLauncherTeardownUntilMs = 0L
     @Volatile
@@ -782,6 +898,7 @@ class CarLinkManager(
         IccoaSessionServer.resolveEffectiveDesktopMode(
             sessionCompat1x = sessionServer.sessionCompat1x,
             preferred = prefs.vivoDesktopMode,
+            useVivoSecondaryLauncherSwap = VendorCompatPolicy.usesVivoSecondaryLauncherSwap(currentPhoneVendor()),
         )
     } else {
         prefs.vivoDesktopMode
@@ -800,6 +917,8 @@ class CarLinkManager(
     private fun cancelSoftApDhcpWatchdog() {
         dhcpWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
         dhcpWatchdogRunnable = null
+        softApStallWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        softApStallWatchdogRunnable = null
     }
 
     private fun scheduleSoftApDhcpWatchdog(phoneBleMac: String) {
@@ -818,20 +937,79 @@ class CarLinkManager(
                 val latest = wifi24g.latestDhcpExhaustionLine()
                 val baseline = dhcpBaselineLine
                 if (latest != null && latest != baseline) {
-                    appendLog("CRITICAL: 检测到 820A 热点 DHCP 地址池耗尽 (192.168.5.2-14 仅 13 IP/3天租期) [$latest]")
-                    appendLog("Auto-recovery: 正在自动从 SoftAP 切至 Wi-Fi Direct P2P (192.168.49.x / 253 IP) 通道…")
+                    appendLog("CRITICAL: 检测到 820A 热点 DHCP 地址池耗尽 (192.168.5.2-14 仅 13 IP/内存租约) [$latest]")
                     mainHandler.post {
                         if (sessionActive) return@post
-                        updateState {
-                            copy(
-                                phase = LinkPhase.CONNECTING,
-                                statusDetail = "车机热点 13 IP 已耗尽，正在自动切换 P2P 通道…",
-                            )
-                        }
-                        wifi24g.switchToP2pGroup(
-                            preferredChannel = prefs.wifi24gChannel,
-                            dueToDhcpExhaustion = true,
+                        cancelSoftApDhcpWatchdog()
+                        val (resetCount, lastResetMs) = wifi24g.currentDhcpResetState()
+                        val action = SoftApDhcpResetPolicy.decideOnExhaustion(
+                            autoResetEnabled = prefs.autoResetSoftApOnDhcpFull,
+                            wirelessMode = prefs.wirelessMode,
+                            consecutiveResets = resetCount,
+                            lastResetElapsedMs = lastResetMs,
+                            nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
                         )
+                        when (action) {
+                            SoftApDhcpResetPolicy.ExhaustionAction.RESET_SOFTAP_DHCP -> {
+                                appendLog("Auto-recovery (DHCP Free): 正在自动重启车机热点以释放 dnsmasq 13 个 IP 租约…")
+                                val cycled = wifi24g.resetSystemSoftApForDhcp(
+                                    carName = prefs.carName,
+                                    preferredChannel = prefs.wifi24gChannel,
+                                    allowP2pFallback = (prefs.wirelessMode == WirelessMode.SOFTAP_AND_P2P),
+                                    reason = "dnsmasq exhaustion after BLE $phoneBleMac",
+                                    manual = false,
+                                )
+                                if (cycled) {
+                                    updateState {
+                                        copy(
+                                            phase = LinkPhase.CONNECTING,
+                                            statusDetail = "热点 13 IP 已满，正在自动重启热点释放 IP…",
+                                        )
+                                    }
+                                } else if (prefs.wirelessMode == WirelessMode.SOFTAP_AND_P2P) {
+                                    appendLog("Auto-recovery: SoftAP DHCP reset unavailable -> falling back to Wi-Fi Direct P2P (192.168.49.x)")
+                                    updateState {
+                                        copy(
+                                            phase = LinkPhase.CONNECTING,
+                                            statusDetail = "车机热点 13 IP 已耗尽，正在自动切换 P2P 通道…",
+                                        )
+                                    }
+                                    wifi24g.switchToP2pGroup(
+                                        preferredChannel = prefs.wifi24gChannel,
+                                        dueToDhcpExhaustion = true,
+                                    )
+                                } else {
+                                    appendLog("Auto-recovery: SoftAP DHCP reset unavailable in SOFTAP_ONLY -> advising manual reset")
+                                    updateState {
+                                        copy(
+                                            phase = LinkPhase.ADVERTISING,
+                                            statusDetail = "热点 13 IP 已满，请在设置中点击「重置热点释放 IP」或切为智能双模",
+                                        )
+                                    }
+                                }
+                            }
+                            SoftApDhcpResetPolicy.ExhaustionAction.SWITCH_TO_P2P -> {
+                                appendLog("Auto-recovery: 正在自动从 SoftAP 切至 Wi-Fi Direct P2P (192.168.49.x / 253 IP) 通道…")
+                                updateState {
+                                    copy(
+                                        phase = LinkPhase.CONNECTING,
+                                        statusDetail = "车机热点 13 IP 已耗尽，正在自动切换 P2P 通道…",
+                                    )
+                                }
+                                wifi24g.switchToP2pGroup(
+                                    preferredChannel = prefs.wifi24gChannel,
+                                    dueToDhcpExhaustion = true,
+                                )
+                            }
+                            SoftApDhcpResetPolicy.ExhaustionAction.ADVISE_MANUAL_RESET -> {
+                                appendLog("SoftAP DHCP pool full in SOFTAP_ONLY (autoReset=${prefs.autoResetSoftApOnDhcpFull}) -> advising manual reset")
+                                updateState {
+                                    copy(
+                                        statusDetail = "热点 13 IP 已满，请在设置中点击「重置热点释放 IP」或开启自动重置",
+                                    )
+                                }
+                            }
+                        }
                     }
                 } else {
                     appendLog("SoftAP wait check (5s after BLE $phoneBleMac): no new dnsmasq exhaustion detected")
@@ -839,10 +1017,91 @@ class CarLinkManager(
             }, "DhcpWatchdog").start()
         }
         dhcpWatchdogRunnable = task
-        mainHandler.postDelayed(task, 5000L)
+        mainHandler.postDelayed(task, SoftApDhcpFailoverPolicy.DNSMASQ_CHECK_DELAY_MS)
+
+        // Secondary 11s stall check:
+        // 1) First inspect 820A hostapd RF health (`txop <= 5 && bgnoise == 0`). If hostapd RF is
+        //    dead, auto-cycle SoftAP OFF -> ON (in BOTH SOFTAP_AND_P2P and SOFTAP_ONLY modes)
+        //    instead of forcing the user to manually toggle hotspot or jumping to P2P.
+        // 2) Otherwise handle silent SoftAP DHCP timeouts (e.g. Xiaomi HyperOS 4 8.7s timeout).
+        val stallTask = Runnable {
+            softApStallWatchdogRunnable = null
+            if (sessionActive || state.phase != LinkPhase.CONNECTING || wifi24g.connectType != 2) {
+                return@Runnable
+            }
+            Thread({
+                val rfHealth = wifi24g.checkHostapdRfHealth()
+                mainHandler.post {
+                    if (sessionActive || state.phase != LinkPhase.CONNECTING || wifi24g.connectType != 2) {
+                        return@post
+                    }
+                    if (rfHealth == HostapdRfHealthPolicy.RfHealth.DEAD_RF) {
+                        val cycled = wifi24g.cycleSystemSoftApForDeadRf(
+                            carName = prefs.carName,
+                            preferredChannel = prefs.wifi24gChannel,
+                            allowP2pFallback = (prefs.wirelessMode == WirelessMode.SOFTAP_AND_P2P),
+                            reason = "11s SoftAP stall after BLE $phoneBleMac",
+                        )
+                        if (cycled) {
+                            updateState {
+                                copy(
+                                    phase = LinkPhase.CONNECTING,
+                                    statusDetail = "检测到车机热点射频异常，正在自动重启热点…",
+                                )
+                            }
+                            return@post
+                        }
+                    }
+                    consecutiveSoftApStalls += 1
+                    val vendor = currentPhoneVendor()
+                    val action = SoftApDhcpFailoverPolicy.decideOnStall(
+                        wirelessMode = prefs.wirelessMode,
+                        vendor = vendor,
+                        consecutiveSoftApStalls = consecutiveSoftApStalls,
+                    )
+                    when (action) {
+                        SoftApDhcpFailoverPolicy.StallAction.SWITCH_TO_P2P -> {
+                            appendLog(
+                                "SoftAP DHCP/AUTH stall (${SoftApDhcpFailoverPolicy.STALL_CHECK_DELAY_MS / 1000}s after BLE $phoneBleMac, " +
+                                    "vendor=${vendor.displayName}, streak=$consecutiveSoftApStalls) -> auto-switching to Wi-Fi Direct P2P (192.168.49.x)",
+                            )
+                            updateState {
+                                copy(
+                                    phase = LinkPhase.CONNECTING,
+                                    statusDetail = "热点 DHCP 接入超时，正在自动切换 Wi-Fi Direct P2P 通道…",
+                                )
+                            }
+                            wifi24g.switchToP2pGroup(
+                                preferredChannel = prefs.wifi24gChannel,
+                                dueToDhcpExhaustion = true,
+                            )
+                        }
+                        SoftApDhcpFailoverPolicy.StallAction.ADVISE_SWITCH_MODE -> {
+                            appendLog(
+                                "SoftAP DHCP/AUTH stall (${SoftApDhcpFailoverPolicy.STALL_CHECK_DELAY_MS / 1000}s after BLE $phoneBleMac, " +
+                                    "vendor=${vendor.displayName}, mode=SOFTAP_ONLY) -> advising wireless mode switch",
+                            )
+                            updateState {
+                                copy(
+                                    statusDetail = "手机连热点后未完成接入，建议在无线设置切为「智能双模」或「仅 Wi-Fi Direct」",
+                                )
+                            }
+                        }
+                        SoftApDhcpFailoverPolicy.StallAction.NONE -> {
+                            appendLog(
+                                "SoftAP stall check (${SoftApDhcpFailoverPolicy.STALL_CHECK_DELAY_MS / 1000}s after BLE $phoneBleMac, " +
+                                    "vendor=${vendor.displayName}, streak=$consecutiveSoftApStalls): waiting for retry",
+                            )
+                        }
+                    }
+                }
+            }, "SoftApStallCheck").start()
+        }
+        softApStallWatchdogRunnable = stallTask
+        mainHandler.postDelayed(stallTask, SoftApDhcpFailoverPolicy.STALL_CHECK_DELAY_MS)
     }
 
-    private fun currentPhoneVendor(): PhoneVendor = VendorCompatPolicy.detectVendor(
+    fun currentPhoneVendor(): PhoneVendor = VendorCompatPolicy.detectVendor(
         manufacturer = bleServer.lastPhoneManufacturer,
         model = bleServer.lastPhoneModel,
         productName = if (::sessionServer.isInitialized) sessionServer.lastAuthProductName else "",
@@ -853,15 +1112,44 @@ class CarLinkManager(
         delayedResumeBleRunnable = null
     }
 
+    private fun onSoftApCycleFailed(reason: String) {
+        if (!started || sessionActive) return
+        appendLog("SoftAP cycle failed (reason=$reason) -> recovering UI to ADVERTISING")
+        updateState {
+            copy(
+                phase = LinkPhase.ADVERTISING,
+                statusDetail = "热点重启未成功，请在车机设置手动开关一次热点后重试（配对码 ${bleServer.currentPin}）",
+            )
+        }
+        bleServer.restartAdvertise(regeneratePin = false)
+    }
+
     private fun onWirelessTransportReady(type: Int, readySsid: String, readyCh: Int) {
         if (!started || sessionActive) return
         bleServer.notifyPendingTransportReady()
-        if (type == 1 && wifi24g.dhcpFailoverActive) {
-            appendLog("DHCP failover complete -> P2P GO ready (SSID=$readySsid ch=$readyCh), restarting BLE advertise")
+        val cycleReason = wifi24g.consumeSoftApCycleCompletedReason()
+        if (type == 1 && (wifi24g.dhcpFailoverActive || cycleReason != null)) {
+            appendLog("Transport ready on P2P GO after failover/cycle (reason=${cycleReason ?: "dhcp-failover"}, SSID=$readySsid ch=$readyCh) -> restarting BLE advertise")
             updateState {
                 copy(
                     phase = LinkPhase.ADVERTISING,
-                    statusDetail = "已自动切换至 ${currentBandLabel()}（避开热点 13 IP 上限），请手机重连（配对码 ${bleServer.currentPin}）",
+                    statusDetail = "已自动切换至 ${currentBandLabel()}（避开热点异常），请手机重连（配对码 ${bleServer.currentPin}）",
+                )
+            }
+            bleServer.restartAdvertise(regeneratePin = false)
+        } else if (cycleReason != null) {
+            val detail = when (cycleReason) {
+                Wifi24gTransport.CYCLE_REASON_AUTO_DHCP,
+                Wifi24gTransport.CYCLE_REASON_MANUAL_DHCP ->
+                    "热点已重置并释放 IP（${currentBandLabel()}），等待手机连接（配对码 ${bleServer.currentPin}）"
+                else ->
+                    "热点射频已自动恢复（${currentBandLabel()}），等待手机连接（配对码 ${bleServer.currentPin}）"
+            }
+            appendLog("SoftAP cycle complete (reason=$cycleReason, SSID=$readySsid ch=$readyCh) -> restarting BLE advertise")
+            updateState {
+                copy(
+                    phase = LinkPhase.ADVERTISING,
+                    statusDetail = detail,
                 )
             }
             bleServer.restartAdvertise(regeneratePin = false)
@@ -898,6 +1186,7 @@ class CarLinkManager(
     fun updateWirelessConfig(mode: WirelessMode = prefs.wirelessMode, channel: Int = prefs.wifi24gChannel) {
         prefs.wirelessMode = mode
         prefs.wifi24gChannel = channel
+        consecutiveSoftApStalls = 0
         if (started && !sessionActive) {
             appendLog("Wireless config updated -> mode=${mode.label}, ch=$channel (reconfiguring transport)")
             wifi24g.reconfigure(prefs.carName, mode, channel)
@@ -908,6 +1197,7 @@ class CarLinkManager(
 
     fun stop() {
         if (!started) return
+        consecutiveSoftApStalls = 0
         cancelSoftApDhcpWatchdog()
         cancelDelayedBleResume()
         started = false
@@ -937,8 +1227,8 @@ class CarLinkManager(
      * and Scheme 3 (融合应用桌面 + 仪表独立高德地图) without disconnecting.
      */
     fun setVivoDesktopMode(mode: VivoDesktopMode): Boolean {
-        if (sessionActive && sessionServer.sessionCompat1x && mode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP) {
-            appendLog("ICCOA 1.x 协议不支持方案 3（双流融合应用），保持方案 2")
+        if (sessionActive && sessionServer.sessionCompat1x && mode != VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+            appendLog("ICCOA 1.x 协议不支持双流视频方案 (${mode.label})，保持方案 2")
             clusterController?.setMode(ClusterMapMode.NAVI_CARD)
             updateState { copy(scheme3Active = false) }
             mainHandler.post { listeners.forEach { it.onFusionAppsUpdated(fusionApps) } }
@@ -958,13 +1248,42 @@ class CarLinkManager(
             return false
         }
         val isNavigating = prefs.clusterEnabled && state.navi.navigating
-        if (mode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+        val useVivoSwap = VendorCompatPolicy.usesVivoSecondaryLauncherSwap(currentPhoneVendor())
+        if (mode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD ||
+            (mode == VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP && useVivoSwap)
+        ) {
+            if (!useVivoSwap) {
+                if (vivoDualSwapActive) {
+                    vivoDualSwapActive = false
+                    applySinkSurfaces()
+                }
+                stopMapOnChannel(activeSecondaryPort, "switch to scheme 2 (non-vivo)")
+                clusterController?.setMode(ClusterMapMode.NAVI_CARD)
+                updateState {
+                    copy(
+                        videoTarget = VideoTarget.CENTER,
+                        statusDetail = "${currentPhoneVendor().displayName} 方案 2：中控桌面(7236) + 仪表导航卡",
+                        scheme3Active = false,
+                    )
+                }
+                if (isNavigating && prefs.autoRouteMapToCluster) {
+                    clusterController?.enableClusterProjection("方案 2：导航中开启仪表导航卡")
+                } else {
+                    clusterController?.disableClusterProjection()
+                }
+                mainHandler.post { listeners.forEach { it.onFusionAppsUpdated(fusionApps) } }
+                return true
+            }
+            val fellBackFromScheme4 = (mode == VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP)
+            if (fellBackFromScheme4) {
+                appendLog("Vivo 不支持方案 4（Jovi 桌面内嵌屏独占高德单实例），已自动回退方案 2")
+            }
             vivoDualSwapActive = true
             applySinkSurfaces()
             updateState {
                 copy(
                     videoTarget = VideoTarget.CENTER,
-                    statusDetail = "方案 2：中控 Jovi 车载桌面(7246) + 仪表导航卡",
+                    statusDetail = "方案 2：中控 Jovi 车载桌面($activeSecondaryPort) + 仪表导航卡",
                     scheme3Active = false,
                     centerVideoRotation = 0,
                 )
@@ -994,11 +1313,11 @@ class CarLinkManager(
                         appendLog("CARLAUNCHER START -> ch=$secPort $launcherPkg (id=$launcherAppId) [scheme 2 switch]")
                         clusterSink.requestIdrFrame()
                     } else if (!secondaryChannelGranted) {
-                        sessionServer.sendRequestNewClusterChannel(IccoaProto.Ports.RTSP_SECONDARY_CLUSTER)
+                        sessionServer.sendRequestNewClusterChannel(activeSecondaryPort)
                     } else {
                         val phoneIp = state.peerDeviceId
                         if (phoneIp.isNotEmpty()) {
-                            clusterSink.connectToPhoneRtsp(phoneIp)
+                            clusterSink.connectToPhoneRtsp(phoneIp, portOverride = activeSecondaryPort)
                         }
                     }
                 }
@@ -1011,13 +1330,38 @@ class CarLinkManager(
             clusterController?.setMode(ClusterMapMode.NAVI_CARD)
             if (isNavigating) {
                 if (clusterController?.isProjectionActive() == true) {
-                    appendLog("方案 2 导航中切换：保持现有仪表 Presentation，仅切换导航卡模式")
+                    appendLog("方案 2 导航中切换：保持现有仪表 Presentation")
                 } else {
                     clusterController?.enableClusterProjection("运行时切至方案 2：导航中开启仪表导航卡")
                 }
             } else {
                 clusterController?.disableClusterProjection()
                 appendLog("已切至方案 2（未导航时副屏关闭，开始导航才显示）")
+            }
+        } else if (mode == VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP) {
+            // Non-vivo 2.0 (e.g. OPPO Car+): keep ch=7236 native desktop uncovered (scheme3Active=false)
+            // and use dynamic activeSecondaryPort (7237) for cluster map.
+            if (vivoDualSwapActive) {
+                vivoDualSwapActive = false
+                applySinkSurfaces()
+            }
+            updateState {
+                copy(
+                    videoTarget = if (isNavigating) VideoTarget.CLUSTER else VideoTarget.CENTER,
+                    statusDetail = "${currentPhoneVendor().displayName} 方案 4：中控桌面(7236) + 仪表独立地图($activeSecondaryPort)",
+                    scheme3Active = false,
+                )
+            }
+            clusterController?.setMode(ClusterMapMode.VIDEO_MAP)
+            if (isNavigating) {
+                if (clusterController?.isProjectionActive() == true) {
+                    appendLog("方案 4 导航中切换：保持现有仪表 Presentation，切换为仪表地图流(ch=$activeSecondaryPort)")
+                } else {
+                    clusterController?.enableClusterProjection("运行时切至方案 4：导航中开启仪表地图")
+                }
+            } else if (clusterController?.evaluateCruiseAutoOpen("运行时切至方案 4（${prefs.clusterAutoTrigger.label}）") != true) {
+                clusterController?.disableClusterProjection()
+                appendLog("已切至方案 4（${prefs.clusterAutoTrigger.label}触发时在副屏显示地图）")
             }
         } else {
             vivoDualSwapActive = false
@@ -1036,7 +1380,7 @@ class CarLinkManager(
             updateState {
                 copy(
                     videoTarget = if (isNavigating) VideoTarget.CLUSTER else VideoTarget.CENTER,
-                    statusDetail = "方案 3：手机镜像 + 融合主页(7236) + 导航时仪表高德(7246)",
+                    statusDetail = "方案 3：融合主页(7236) + 导航时仪表高德($activeSecondaryPort)",
                     scheme3Active = true,
                     centerAppPkg = "",
                 )
@@ -1056,9 +1400,9 @@ class CarLinkManager(
                 } else {
                     clusterController?.enableClusterProjection("运行时切至方案 3：导航中开启仪表高德")
                 }
-            } else {
+            } else if (clusterController?.evaluateCruiseAutoOpen("运行时切至方案 3（${prefs.clusterAutoTrigger.label}）") != true) {
                 clusterController?.disableClusterProjection()
-                appendLog("已切至方案 3（未导航时副屏关闭，开始导航才在副屏显示高德）")
+                appendLog("已切至方案 3（${prefs.clusterAutoTrigger.label}触发时在副屏显示高德）")
             }
         }
         FusionAppsProvider.notifyUpdated(context, connected = sessionActive, appCount = fusionApps.size)
@@ -1724,9 +2068,45 @@ class CarLinkManager(
         if (sessionActive) return
         cancelDelayedBleResume()
         reconnectFailureStreak = ReconnectBackoff.resetStreak()
+        consecutiveSoftApStalls = 0
+        wifi24g.resetDeadRfRecoveryBudget()
+        wifi24g.resetDhcpResetBudget()
         appendLog("Manual pairing refresh requested (backoff reset)")
         ensureWirelessReady()
         bleServer.restartAdvertise(regeneratePin = true)
+    }
+
+    /**
+     * User-triggered DHCP lease free: restarts system SoftAP to clear all 13 in-memory
+     * `dnsmasq` IP leases (`192.168.5.2..14`) and recover from zombie RF if any.
+     */
+    fun manualResetSoftApDhcp(): Boolean {
+        if (!started) {
+            ensureStarted()
+            return false
+        }
+        if (sessionActive) return false
+        if (prefs.wirelessMode == WirelessMode.P2P_ONLY) return false
+        cancelSoftApDhcpWatchdog()
+        cancelDelayedBleResume()
+        consecutiveSoftApStalls = 0
+        reconnectFailureStreak = ReconnectBackoff.resetStreak()
+        val ok = wifi24g.resetSystemSoftApForDhcp(
+            carName = prefs.carName,
+            preferredChannel = prefs.wifi24gChannel,
+            allowP2pFallback = (prefs.wirelessMode == WirelessMode.SOFTAP_AND_P2P),
+            reason = "user manual button",
+            manual = true,
+        )
+        if (ok) {
+            updateState {
+                copy(
+                    phase = LinkPhase.CONNECTING,
+                    statusDetail = "正在重启车机热点以释放 DHCP 地址池…",
+                )
+            }
+        }
+        return ok
     }
 
     fun disconnectSession() {
@@ -1744,14 +2124,18 @@ class CarLinkManager(
     }
 
     private fun applySinkSurfaces() {
-        appendLog("applySinkSurfaces(swap=$vivoDualSwapActive): centerSurface=$centerSurface (${centerW}x$centerH), clusterSurface=$clusterSurface (${clusterW}x$clusterH)")
+        val swappedCluster = isSwappedClusterMapActive()
+        appendLog("applySinkSurfaces(swap=$vivoDualSwapActive, swappedCluster=$swappedCluster): centerSurface=$centerSurface (${centerW}x$centerH), clusterSurface=$clusterSurface (${clusterW}x$clusterH)")
+        if (lastSurfaceSwapState != vivoDualSwapActive) {
+            // Detach both before swapping ownership to prevent MediaCodec nativeWindowConnect(-22)
+            primarySink.attachSurface(null, 0, 0)
+            clusterSink.attachSurface(null, 0, 0)
+            lastSurfaceSwapState = vivoDualSwapActive
+        }
         if (vivoDualSwapActive) {
-            // Scheme 2: detach primarySink BEFORE attaching centerSurface to clusterSink
-            primarySink.attachSurface(null, centerW, centerH)
             clusterSink.attachSurface(centerSurface, centerW, centerH)
+            primarySink.attachSurface(if (swappedCluster) clusterSurface else null, clusterW, clusterH)
         } else {
-            // Scheme 3: detach clusterSink BEFORE attaching centerSurface to primarySink
-            // to avoid MediaCodec nativeWindowConnect(-22) surface ownership conflict
             clusterSink.attachSurface(clusterSurface, clusterW, clusterH)
             primarySink.attachSurface(centerSurface, centerW, centerH)
         }
@@ -1803,7 +2187,30 @@ class CarLinkManager(
         clusterW = width.coerceAtLeast(1280)
         clusterH = height.coerceAtLeast(480)
         if (!sessionActive) {
-            appendLog("ICCOA 2.0 dual-stream channel 2 (7246/15560) armed & waiting for phone")
+            appendLog("ICCOA 2.0 dual-stream channel 2 ($activeSecondaryPort/15560) armed & waiting for phone")
+            return
+        }
+        if (isSwappedClusterMapActive()) {
+            val map = discoveredMapApp
+            val mapPkg = resolveMapIdentity(map).second
+            val spec = resolveActiveClusterStreamSpec()
+            appendLog("Scheme 4 swapped cluster MAP -> ch=7236 (${map?.label ?: "高德地图"}, pkg=$mapPkg, ${spec.width}x${spec.height}@${spec.fps})")
+            val phoneIp = state.peerDeviceId
+            if (!primarySink.isRtspConnected() && phoneIp.isNotEmpty()) {
+                primarySink.connectToPhoneRtsp(phoneIp)
+            }
+            launchMapOnChannel(
+                app = map,
+                width = spec.width,
+                height = spec.height,
+                targetCh = IccoaProto.Ports.RTSP_PRIMARY,
+                reason = "scheme 4 cluster map",
+                guard = {
+                    isSwappedClusterMapActive() &&
+                        (clusterController?.isProjectionActive() == true || state.navi.navigating)
+                },
+            )
+            primarySink.requestIdrFrame()
             return
         }
         if (clusterSink.isRtspConnected()) {
@@ -1811,11 +2218,12 @@ class CarLinkManager(
             val secPort = activeSecondaryPort
             val map = discoveredMapApp
             val mapPkg = resolveMapIdentity(map).second
-            appendLog("Reusing active SECRTSP:$secPort -> foreground + InvokeApp(${map?.label ?: "高德地图"}, pkg=$mapPkg) + IDR")
+            val spec = resolveActiveClusterStreamSpec()
+            appendLog("Reusing active SECRTSP:$secPort -> foreground + InvokeApp(${map?.label ?: "高德地图"}, pkg=$mapPkg, ${spec.width}x${spec.height}@${spec.fps}) + IDR")
             launchMapOnChannel(
                 app = map,
-                width = 1280,
-                height = 480,
+                width = spec.width,
+                height = spec.height,
                 targetCh = secPort,
                 reason = "cluster request",
                 guard = {
@@ -1826,13 +2234,32 @@ class CarLinkManager(
             return
         }
         secondaryChannelGranted = false
-        sessionServer.sendRequestNewClusterChannel(IccoaProto.Ports.RTSP_SECONDARY_CLUSTER)
+        val reqSecPort = VendorCompatPolicy.defaultSecondaryRtspPort(currentPhoneVendor())
+        activeSecondaryPort = reqSecPort
+        sessionServer.sendRequestNewClusterChannel(reqSecPort)
         mainHandler.postDelayed({
             if (sessionActive && !clusterSink.isRtspConnected()) {
-                appendLog("SECRTSP:7246 not connected within 5s -> switching cluster to NAVI_CARD dual-screen mode")
+                appendLog("SECRTSP:$reqSecPort not connected within 5s -> switching cluster to NAVI_CARD dual-screen mode")
                 clusterController?.onSecondaryStreamUnavailable()
             }
         }, 5000L)
+    }
+
+    /** Resolves effective secondary/cluster stream resolution, DPI & FPS for current Wi-Fi band and user prefs. */
+    fun resolveActiveClusterStreamSpec(): ClusterStreamSpec {
+        val activeCh = if (wifi24g.channel > 0) wifi24g.channel else prefs.wifi24gChannel
+        val is5Ghz = activeCh > 14
+        return ClusterStreamSpec.resolve(
+            is5Ghz = is5Ghz,
+            mode = prefs.clusterQualityMode,
+            manualResolution = prefs.clusterManualResolution,
+            manualFps = prefs.clusterManualFps,
+        )
+    }
+
+    fun isActiveBand5Ghz(): Boolean {
+        val activeCh = if (wifi24g.channel > 0) wifi24g.channel else prefs.wifi24gChannel
+        return activeCh > 14
     }
 
     fun switchVideoTarget(target: VideoTarget) {
@@ -1910,6 +2337,7 @@ class CarLinkManager(
         )
         updateState { copy(navi = demo) }
         clusterController?.onNavigationUpdated(demo)
+        FusionAppsProvider.notifyNavigationUpdated(context, demo)
         appendLog("Injected test navigation snapshot to cluster")
     }
 
@@ -1917,6 +2345,7 @@ class CarLinkManager(
         val endNav = NaviSnapshot(navigating = false, updatedAtMs = System.currentTimeMillis())
         updateState { copy(navi = endNav) }
         clusterController?.onNavigationUpdated(endNav)
+        FusionAppsProvider.notifyNavigationUpdated(context, endNav)
         appendLog("Injected test navigation STOP (nav=false)")
     }
 
@@ -2067,6 +2496,7 @@ class CarLinkManager(
         } else {
             starvationAdvice ?: reason
         }
+        val clearedNavi = NaviSnapshot(navigating = false, updatedAtMs = System.currentTimeMillis())
         updateState {
             copy(
                 phase = if (resumeDelayMs > 0L) LinkPhase.INITIALIZING else LinkPhase.ADVERTISING,
@@ -2075,12 +2505,14 @@ class CarLinkManager(
                 activeMapApp = false,
                 activeAppName = "",
                 videoTarget = VideoTarget.CENTER,
+                navi = clearedNavi,
                 music = MusicSnapshot(),
                 phoneState = PhoneStateSnapshot(),
                 mirrorState = -1,
                 statusDetail = backoffDetail,
             )
         }
+        FusionAppsProvider.notifyNavigationUpdated(context, clearedNavi)
         cancelDelayedBleResume()
         if (resumeDelayMs > 0L) {
             val task = Runnable {
@@ -2220,6 +2652,7 @@ class CarLinkManager(
     }
 
     companion object {
+        private val APP_LIST_EMPTY_RETRY_DELAYS_MS = longArrayOf(1_500L, 3_500L, 6_500L)
         private const val TAG = "LynkcoCarLink20"
         private const val MAX_LOG_LINES = 2000
         private const val SENSOR_REPORT_INTERVAL_MS = 2000L

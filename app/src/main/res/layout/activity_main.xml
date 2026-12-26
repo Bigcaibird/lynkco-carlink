@@ -660,7 +660,7 @@
                                 android:id="@+id/rbVivoLauncherCard"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
-                                android:layout_marginEnd="10dp"
+                                android:layout_marginEnd="8dp"
                                 android:layout_weight="1"
                                 android:background="@drawable/bg_oem_card_inner"
                                 android:padding="12dp"
@@ -672,10 +672,22 @@
                                 android:id="@+id/rbVivoFusionMap"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
+                                android:layout_marginEnd="8dp"
                                 android:layout_weight="1"
                                 android:background="@drawable/bg_oem_card_inner"
                                 android:padding="12dp"
                                 android:text="方案 3：融合桌面 + 仪表独立高德\n中控独立应用/镜像，副屏 3D 地图"
+                                android:textColor="@color/oem_text_main"
+                                android:textSize="@dimen/ui_body_text" />
+
+                            <RadioButton
+                                android:id="@+id/rbVivoLauncherMap"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_oem_card_inner"
+                                android:padding="12dp"
+                                android:text="方案 4：车载桌面 + 仪表独立地图（仅 OPPO/一加）\n中控 Car+ 桌面 + 副屏地图，vivo 自动回退方案 2"
                                 android:textColor="@color/oem_text_main"
                                 android:textSize="@dimen/ui_body_text" />
                         </RadioGroup>
@@ -855,6 +867,38 @@
                                     android:textColor="@color/oem_accent_on"
                                     android:textSize="@dimen/ui_body_text" />
                             </LinearLayout>
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <Switch
+                                    android:id="@+id/swAutoResetDhcp"
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginEnd="12dp"
+                                    android:layout_weight="1"
+                                    android:checked="true"
+                                    android:text="热点 IP 满池自动重置释放（清空 13 IP 内存租约，默认开启）"
+                                    android:textColor="@color/oem_text_main"
+                                    android:textSize="@dimen/ui_body_text" />
+
+                                <Button
+                                    android:id="@+id/btnResetSoftApDhcp"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="38dp"
+                                    android:background="@drawable/bg_oem_btn_secondary"
+                                    android:minWidth="0dp"
+                                    android:paddingStart="14dp"
+                                    android:paddingEnd="14dp"
+                                    android:text="重置热点释放 IP"
+                                    android:textAllCaps="false"
+                                    android:textColor="@color/oem_btn_secondary_text"
+                                    android:textSize="13sp" />
+                            </LinearLayout>
                         </LinearLayout>
 
                         <TextView
@@ -1007,6 +1051,50 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="12dp"
+                                android:text="仪表自动投屏时机（方案 3 / OPPO 方案 4 巡航地图支持）"
+                                android:textColor="@color/oem_text_sub"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+
+                            <RadioGroup
+                                android:id="@+id/rgClusterAutoTrigger"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="6dp"
+                                android:orientation="horizontal">
+
+                                <RadioButton
+                                    android:id="@+id/rbTriggerNaviOnly"
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:text="仅导航时（默认）"
+                                    android:textColor="@color/oem_text_main"
+                                    android:textSize="@dimen/ui_body_text" />
+
+                                <RadioButton
+                                    android:id="@+id/rbTriggerOnConnect"
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:text="连接即常显（全时巡航）"
+                                    android:textColor="@color/oem_text_main"
+                                    android:textSize="@dimen/ui_body_text" />
+
+                                <RadioButton
+                                    android:id="@+id/rbTriggerOnDriving"
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:text="车速 &gt; 0（行车巡航）"
+                                    android:textColor="@color/oem_text_main"
+                                    android:textSize="@dimen/ui_body_text" />
+                            </RadioGroup>
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="12dp"
                                 android:text="仪表主题风格（方案 2 TBT 与方案 3 地图模式全通用 · 严格避让原车 A–H 区）"
                                 android:textColor="@color/oem_text_sub"
                                 android:textSize="12sp"
@@ -1018,6 +1106,146 @@
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="8dp"
                                 android:orientation="vertical" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="14dp"
+                            android:background="@drawable/bg_oem_card_inner"
+                            android:orientation="vertical"
+                            android:padding="14dp">
+
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:text="副屏分辨率与帧率（方案 3/4 仪表地图，重连生效）"
+                                    android:textColor="@color/oem_text_main"
+                                    android:textSize="@dimen/ui_body_text"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:id="@+id/tvClusterQualitySummary"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:background="@drawable/bg_oem_pill"
+                                    android:paddingStart="10dp"
+                                    android:paddingTop="4dp"
+                                    android:paddingEnd="10dp"
+                                    android:paddingBottom="4dp"
+                                    android:text="1920×720 · 30 FPS（5G 自动）"
+                                    android:textColor="@color/oem_info"
+                                    android:textSize="12sp" />
+                            </LinearLayout>
+
+                            <RadioGroup
+                                android:id="@+id/rgClusterQualityMode"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:orientation="horizontal">
+
+                                <RadioButton
+                                    android:id="@+id/rbClusterQualityAuto"
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:text="自动（5G 原生 1920×720@30 / 2.4G 1280×480）"
+                                    android:textColor="@color/oem_text_main"
+                                    android:textSize="@dimen/ui_body_text" />
+
+                                <RadioButton
+                                    android:id="@+id/rbClusterQualityManual"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginStart="12dp"
+                                    android:text="手动自定义"
+                                    android:textColor="@color/oem_text_main"
+                                    android:textSize="@dimen/ui_body_text" />
+                            </RadioGroup>
+
+                            <LinearLayout
+                                android:id="@+id/clusterManualQualityBox"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp"
+                                android:orientation="vertical"
+                                android:visibility="gone">
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="手动副屏分辨率"
+                                    android:textColor="@color/oem_text_sub"
+                                    android:textSize="12sp" />
+
+                                <RadioGroup
+                                    android:id="@+id/rgClusterManualRes"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="4dp"
+                                    android:orientation="horizontal">
+
+                                    <RadioButton
+                                        android:id="@+id/rbClusterRes1920"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:text="1920×720（仪表原生超清 · 240 DPI）"
+                                        android:textColor="@color/oem_text_main"
+                                        android:textSize="@dimen/ui_body_text" />
+
+                                    <RadioButton
+                                        android:id="@+id/rbClusterRes1280"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:text="1280×480（流畅省带宽 · 160 DPI）"
+                                        android:textColor="@color/oem_text_main"
+                                        android:textSize="@dimen/ui_body_text" />
+                                </RadioGroup>
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="8dp"
+                                    android:text="手动副屏帧率"
+                                    android:textColor="@color/oem_text_sub"
+                                    android:textSize="12sp" />
+
+                                <RadioGroup
+                                    android:id="@+id/rgClusterManualFps"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="4dp"
+                                    android:orientation="horizontal">
+
+                                    <RadioButton
+                                        android:id="@+id/rbClusterFps30"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:text="30 FPS（推荐，820A 双路解码最稳）"
+                                        android:textColor="@color/oem_text_main"
+                                        android:textSize="@dimen/ui_body_text" />
+
+                                    <RadioButton
+                                        android:id="@+id/rbClusterFps60"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:text="60 FPS（高帧率）"
+                                        android:textColor="@color/oem_text_main"
+                                        android:textSize="@dimen/ui_body_text" />
+                                </RadioGroup>
+                            </LinearLayout>
                         </LinearLayout>
 
                         <LinearLayout

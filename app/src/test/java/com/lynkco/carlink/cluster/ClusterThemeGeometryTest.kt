@@ -1,5 +1,8 @@
 package com.lynkco.carlink.cluster
 
+import com.lynkco.carlink.config.ClusterQualityMode
+import com.lynkco.carlink.config.ClusterResolution
+import com.lynkco.carlink.config.ClusterStreamSpec
 import com.lynkco.carlink.config.ClusterTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -49,5 +52,43 @@ class ClusterThemeGeometryTest {
         assertTrue("Speed arc right bottom ($arcBottomRightY) must stay above OEM Zone F ($zoneFTop)", arcBottomRightY < zoneFTop)
         assertTrue("Speed arc outer right ($arcRightmostX) must stay clear of stage left (${ClusterGeometry820A.STAGE_LEFT})", arcRightmostX < ClusterGeometry820A.STAGE_LEFT)
         assertTrue("Speed arc right X check", ClusterGeometry820A.SPEED_ARC_CX + (cos(endRad) * outerR).toFloat() < ClusterGeometry820A.STAGE_LEFT)
+    }
+
+    @Test
+    fun clusterStreamSpecAutoAndManualResolution() {
+        // AUTO on 5GHz -> native 1920x720 @ 240dpi @ 30fps
+        val auto5g = ClusterStreamSpec.resolve(
+            is5Ghz = true,
+            mode = ClusterQualityMode.AUTO,
+            manualResolution = ClusterResolution.SD_1280x480,
+            manualFps = 60,
+        )
+        assertEquals(ClusterStreamSpec(1920, 720, 240, 30), auto5g)
+
+        // AUTO on 2.4GHz -> safe 1280x480 @ 160dpi @ 30fps
+        val auto24g = ClusterStreamSpec.resolve(
+            is5Ghz = false,
+            mode = ClusterQualityMode.AUTO,
+            manualResolution = ClusterResolution.HD_1920x720,
+            manualFps = 60,
+        )
+        assertEquals(ClusterStreamSpec(1280, 480, 160, 30), auto24g)
+
+        // MANUAL honors user choice regardless of Wi-Fi band
+        val manualHd60 = ClusterStreamSpec.resolve(
+            is5Ghz = false,
+            mode = ClusterQualityMode.MANUAL,
+            manualResolution = ClusterResolution.HD_1920x720,
+            manualFps = 60,
+        )
+        assertEquals(ClusterStreamSpec(1920, 720, 240, 60), manualHd60)
+
+        val manualSd30 = ClusterStreamSpec.resolve(
+            is5Ghz = true,
+            mode = ClusterQualityMode.MANUAL,
+            manualResolution = ClusterResolution.SD_1280x480,
+            manualFps = 25,
+        )
+        assertEquals(ClusterStreamSpec(1280, 480, 160, 30), manualSd30)
     }
 }

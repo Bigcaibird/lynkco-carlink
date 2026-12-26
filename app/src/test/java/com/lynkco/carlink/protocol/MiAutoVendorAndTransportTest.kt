@@ -235,4 +235,440 @@ class MiAutoVendorAndTransportTest {
         assertTrue(ScreenSizePolicy.needsRenegotiation(1080, 1920, 1920, 1080))
         assertFalse(ScreenSizePolicy.needsRenegotiation(0, 0, 1920, 1080))
     }
+
+    @Test
+    fun softApStatePolicyPreventsEnablingCollisionDetectsFailedAndFiltersCarBridge() {
+        assertEquals(SoftApStatePolicy.Action.WAIT_DISABLING, SoftApStatePolicy.decideAction(10))
+        assertEquals(SoftApStatePolicy.Action.START_FRESH, SoftApStatePolicy.decideAction(11))
+        assertEquals(SoftApStatePolicy.Action.WAIT_ENABLING, SoftApStatePolicy.decideAction(12))
+        assertEquals(SoftApStatePolicy.Action.REUSE_RUNNING, SoftApStatePolicy.decideAction(13))
+        assertEquals(SoftApStatePolicy.Action.RECOVER_FROM_FAILED, SoftApStatePolicy.decideAction(14))
+        assertEquals(SoftApStatePolicy.Action.START_FRESH, SoftApStatePolicy.decideAction(-1))
+
+        // Cached transportReady must be invalidated on FAILED(14), DISABLED(11), DISABLING(10), ENABLING(12)
+        assertFalse(SoftApStatePolicy.isCachedSystemSoftApValid(14, "192.168.5.1"))
+        assertFalse(SoftApStatePolicy.isCachedSystemSoftApValid(11, "192.168.5.1"))
+        assertFalse(SoftApStatePolicy.isCachedSystemSoftApValid(10, null))
+        assertFalse(SoftApStatePolicy.isCachedSystemSoftApValid(12, null))
+        assertTrue(SoftApStatePolicy.isCachedSystemSoftApValid(13, "192.168.5.1"))
+        assertTrue(SoftApStatePolicy.isCachedSystemSoftApValid(13, null))
+        assertFalse(SoftApStatePolicy.isCachedSystemSoftApValid(13, "198.18.50.1"))
+        assertTrue(SoftApStatePolicy.isCachedSystemSoftApValid(-1, null))
+
+        // 198.18.50.1 (Lynk&Co br0) and 169.254.x.x are rejected as SoftAP IPv4
+        assertFalse(SoftApStatePolicy.isPlausibleSoftApIpv4("198.18.50.1"))
+        assertFalse(SoftApStatePolicy.isPlausibleSoftApIpv4("169.254.1.2"))
+        assertFalse(SoftApStatePolicy.isPlausibleSoftApIpv4(""))
+        assertTrue(SoftApStatePolicy.isPlausibleSoftApIpv4("192.168.5.1"))
+        assertTrue(SoftApStatePolicy.isPlausibleSoftApIpv4("192.168.43.1"))
+
+        // SoftApNetworkPolicy must exclude br0 (198.18.50.1) while keeping wlan0/ap0/ap_br_0
+        val carBridgeOnly = listOf(
+            ApInterfaceCandidate("br0", isLoopback = false, isUp = true, siteLocalIpv4 = "198.18.50.1"),
+            ApInterfaceCandidate("eth0", isLoopback = false, isUp = true, siteLocalIpv4 = "10.0.2.15"),
+        )
+        assertNull(SoftApNetworkPolicy.pickApInterface(carBridgeOnly, stationIpv4 = null))
+
+        val withApBridge = listOf(
+            ApInterfaceCandidate("br0", isLoopback = false, isUp = true, siteLocalIpv4 = "198.18.50.1"),
+            ApInterfaceCandidate("ap_br_0", isLoopback = false, isUp = true, siteLocalIpv4 = "192.168.5.1"),
+        )
+        assertEquals("ap_br_0", SoftApNetworkPolicy.pickApInterface(withApBridge, stationIpv4 = null)?.name)
+
+        // Cooldown prevents infinite Wi-Fi toggle loops
+        assertTrue(SoftApStatePolicy.canAttemptFailedRecovery(lastRecoveryElapsedMs = 0L, nowElapsedMs = 5_000L))
+        assertFalse(SoftApStatePolicy.canAttemptFailedRecovery(lastRecoveryElapsedMs = 5_000L, nowElapsedMs = 20_000L))
+        assertTrue(SoftApStatePolicy.canAttemptFailedRecovery(lastRecoveryElapsedMs = 5_000L, nowElapsedMs = 35_000L))
+    }
+
+    @Test
+    fun oppoCarPlusProtocolCompatMatchesOcar1732Decompilation() {
+        // Real ClientInfo JSON format from com.oplus.ocar.v17.32.4 BluetoothLeService.h():
+        // no pinCodeOrAuthentication field, manufactures="OPPO", channel >= 36, type=1002 or 1001.
+        val oppoJson =
+            """{"id":"ab12cd","model":"PKB110","name":"ConTest_a1b","band":1,"mac":"02:11:22:33:44:55","type":1002,"manufactures":"OPPO","channel":36,"direct":true}"""
+        val info = VendorCompatPolicy.parseBleClientInfo(oppoJson)
+        assertEquals(PhoneVendor.OPPO, info.vendor)
+        assertEquals("OPPO", info.manufacturer)
+        assertEquals(1002, info.expectConnectType)
+        assertEquals(36, info.channel)
+        assertFalse(info.isReconnectZeroPin)
+        assertFalse(VendorCompatPolicy.useTcpRtp(info.vendor))
+        assertEquals(4_000L, VendorCompatPolicy.audioFocusLossIgnoreMs(info.vendor))
+
+        // OPPO Car+ uses SECRTSP=7237 (ChannelType.SECRTSP) and renders desktop on ch=7236 (no vivo swap)
+        assertEquals(7237, VendorCompatPolicy.defaultSecondaryRtspPort(PhoneVendor.OPPO))
+        assertEquals(7246, VendorCompatPolicy.defaultSecondaryRtspPort(PhoneVendor.VIVO))
+        assertFalse(VendorCompatPolicy.usesVivoSecondaryLauncherSwap(PhoneVendor.OPPO))
+        assertTrue(VendorCompatPolicy.usesVivoSecondaryLauncherSwap(PhoneVendor.VIVO))
+
+        // Non-zero freq fallback prevents OPPO WifiP2pService from forcing groupOwnerBand=2 (5GHz) on 2.4GHz
+        assertEquals(5745, VendorCompatPolicy.resolveReportedFrequencyMhz(0, PhoneVendor.OPPO, preferredChannel = 149, phoneBand = 1))
+        assertEquals(2437, VendorCompatPolicy.resolveReportedFrequencyMhz(0, PhoneVendor.OPPO, preferredChannel = 6, phoneBand = 0))
+    }
+
+    @Test
+    fun softApDhcpFailoverPolicyHandlesSilentXiaomiStallAndProtectsOtherVendors() {
+        // Xiaomi HyperOS 4 silent SoftAP DHCP stall (8.7s timeout without dnsmasq exhaustion):
+        // triggers immediate P2P failover on 1st 11s stall in SOFTAP_AND_P2P
+        assertEquals(
+            SoftApDhcpFailoverPolicy.StallAction.SWITCH_TO_P2P,
+            SoftApDhcpFailoverPolicy.decideOnStall(WirelessMode.SOFTAP_AND_P2P, PhoneVendor.XIAOMI, consecutiveSoftApStalls = 1),
+        )
+        // In SOFTAP_ONLY, never silently violate user mode; advise switching instead
+        assertEquals(
+            SoftApDhcpFailoverPolicy.StallAction.ADVISE_SWITCH_MODE,
+            SoftApDhcpFailoverPolicy.decideOnStall(WirelessMode.SOFTAP_ONLY, PhoneVendor.XIAOMI, consecutiveSoftApStalls = 1),
+        )
+        // Non-Xiaomi (vivo/OPPO) requires 2 consecutive stalls to avoid false failover on slow user prompts
+        assertEquals(
+            SoftApDhcpFailoverPolicy.StallAction.NONE,
+            SoftApDhcpFailoverPolicy.decideOnStall(WirelessMode.SOFTAP_AND_P2P, PhoneVendor.VIVO, consecutiveSoftApStalls = 1),
+        )
+        assertEquals(
+            SoftApDhcpFailoverPolicy.StallAction.SWITCH_TO_P2P,
+            SoftApDhcpFailoverPolicy.decideOnStall(WirelessMode.SOFTAP_AND_P2P, PhoneVendor.VIVO, consecutiveSoftApStalls = 2),
+        )
+        assertEquals(
+            SoftApDhcpFailoverPolicy.StallAction.ADVISE_SWITCH_MODE,
+            SoftApDhcpFailoverPolicy.decideOnStall(WirelessMode.SOFTAP_ONLY, PhoneVendor.OPPO, consecutiveSoftApStalls = 2),
+        )
+        assertEquals(
+            SoftApDhcpFailoverPolicy.StallAction.NONE,
+            SoftApDhcpFailoverPolicy.decideOnStall(WirelessMode.P2P_ONLY, PhoneVendor.XIAOMI, consecutiveSoftApStalls = 3),
+        )
+        assertEquals(
+            SoftApDhcpFailoverPolicy.StallAction.NONE,
+            SoftApDhcpFailoverPolicy.decideOnStall(WirelessMode.SOFTAP_AND_P2P, PhoneVendor.XIAOMI, consecutiveSoftApStalls = 0),
+        )
+    }
+
+    @Test
+    fun hostapdRfHealthPolicyDetects820aZombieRfAndEnforcesBudget() {
+        // Real 820A dead-RF logcat snippet from carlink_diag_20261226_083620.zip
+        val deadRfLog = """
+            12-26 08:36:12.978 15288 15288 W hostapd : ****chnaim stats : chanspec=0xd095 txop=1 bgnoise=0 ****
+            12-26 08:36:13.299 15288 15288 W hostapd : ****chnaim stats : chanspec=0xd095 txop=0 bgnoise=0 ****
+            12-26 08:36:13.600 15288 15288 W hostapd : ****chnaim stats : chanspec=0xd095 txop=0 bgnoise=0 ****
+        """.trimIndent()
+        assertEquals(HostapdRfHealthPolicy.RfHealth.DEAD_RF, HostapdRfHealthPolicy.evaluateLogcat(deadRfLog))
+
+        // Real 820A healthy-RF logcat snippet from carlink_diag_20261226_084144.zip
+        val healthyLog = """
+            12-26 08:41:23.111 16226 16226 W hostapd : ****chnaim stats : chanspec=0xd095 txop=100 bgnoise=-80 ****
+            12-26 08:41:25.118 16226 16226 W hostapd : ****chnaim stats : chanspec=0xd095 txop=99 bgnoise=-80 ****
+        """.trimIndent()
+        assertEquals(HostapdRfHealthPolicy.RfHealth.HEALTHY, HostapdRfHealthPolicy.evaluateLogcat(healthyLog))
+
+        // Transition from dead RF -> healthy RF after hotspot cycle must report HEALTHY
+        val recoveredLog = deadRfLog + "\n" + healthyLog
+        assertEquals(HostapdRfHealthPolicy.RfHealth.HEALTHY, HostapdRfHealthPolicy.evaluateLogcat(recoveredLog))
+
+        // Single sample or empty logcat (e.g. emulator / non-820A) must return UNKNOWN (no false trigger)
+        assertEquals(HostapdRfHealthPolicy.RfHealth.UNKNOWN, HostapdRfHealthPolicy.evaluateLogcat(""))
+        assertEquals(
+            HostapdRfHealthPolicy.RfHealth.UNKNOWN,
+            HostapdRfHealthPolicy.evaluateLogcat("12-26 08:36:12.978 15288 15288 W hostapd : ****chnaim stats : chanspec=0xd095 txop=0 bgnoise=0 ****"),
+        )
+
+        // Negative bgnoise even with low txop indicates live RF (e.g. busy channel), NOT dead RF
+        val busyLiveRfLog = """
+            1798245372.978 16226 16226 W hostapd : ****chnaim stats : chanspec=0xd095 txop=0 bgnoise=-85 ****
+            1798245374.978 16226 16226 W hostapd : ****chnaim stats : chanspec=0xd095 txop=0 bgnoise=-85 ****
+        """.trimIndent()
+        assertEquals(HostapdRfHealthPolicy.RfHealth.HEALTHY, HostapdRfHealthPolicy.evaluateLogcat(busyLiveRfLog))
+
+        // Stale logcat ring-buffer lines from BEFORE SoftAP restart (or old dead PID) must be ignored
+        val epochDeadLog = """
+            1798245372.978 15288 15288 W hostapd : ****chnaim stats : chanspec=0xd095 txop=0 bgnoise=0 ****
+            1798245373.299 15288 15288 W hostapd : ****chnaim stats : chanspec=0xd095 txop=1 bgnoise=0 ****
+        """.trimIndent()
+        val snap = HostapdRfHealthPolicy.evaluateLogcatSnapshot(epochDeadLog, minEpochSec = 1798245370.0)
+        assertEquals(HostapdRfHealthPolicy.RfHealth.DEAD_RF, snap.health)
+        assertEquals(15288, snap.latestPid)
+        // Filtered by newer SoftAP start timestamp -> UNKNOWN (no false restart!)
+        assertEquals(
+            HostapdRfHealthPolicy.RfHealth.UNKNOWN,
+            HostapdRfHealthPolicy.evaluateLogcat(epochDeadLog, minEpochSec = 1798245375.0),
+        )
+        // Filtered by excluded old dead PID -> UNKNOWN (no false restart!)
+        assertEquals(
+            HostapdRfHealthPolicy.RfHealth.UNKNOWN,
+            HostapdRfHealthPolicy.evaluateLogcat(epochDeadLog, minEpochSec = 0.0, excludePid = 15288),
+        )
+
+        // Cooldown and max-cycle budget guard
+        assertTrue(HostapdRfHealthPolicy.canAttemptDeadRfCycle(lastCycleElapsedMs = 0L, nowElapsedMs = 5_000L, consecutiveCycles = 0))
+        assertFalse(HostapdRfHealthPolicy.canAttemptDeadRfCycle(lastCycleElapsedMs = 5_000L, nowElapsedMs = 15_000L, consecutiveCycles = 1))
+        assertTrue(HostapdRfHealthPolicy.canAttemptDeadRfCycle(lastCycleElapsedMs = 5_000L, nowElapsedMs = 26_000L, consecutiveCycles = 1))
+        assertFalse(HostapdRfHealthPolicy.canAttemptDeadRfCycle(lastCycleElapsedMs = 5_000L, nowElapsedMs = 60_000L, consecutiveCycles = 2))
+    }
+
+    @Test
+    fun softApDhcpResetPolicyResetsFirstThenFallsBackToP2pOrAdvises() {
+        // Default enabled: 1st exhaustion resets SoftAP DHCP in BOTH SOFTAP_AND_P2P and SOFTAP_ONLY
+        assertEquals(
+            SoftApDhcpResetPolicy.ExhaustionAction.RESET_SOFTAP_DHCP,
+            SoftApDhcpResetPolicy.decideOnExhaustion(
+                autoResetEnabled = true,
+                wirelessMode = WirelessMode.SOFTAP_AND_P2P,
+                consecutiveResets = 0,
+                lastResetElapsedMs = 0L,
+                nowElapsedMs = 5_000L,
+            ),
+        )
+        assertEquals(
+            SoftApDhcpResetPolicy.ExhaustionAction.RESET_SOFTAP_DHCP,
+            SoftApDhcpResetPolicy.decideOnExhaustion(
+                autoResetEnabled = true,
+                wirelessMode = WirelessMode.SOFTAP_ONLY,
+                consecutiveResets = 0,
+                lastResetElapsedMs = 0L,
+                nowElapsedMs = 5_000L,
+            ),
+        )
+        // After 1 auto-reset without success -> fall back to P2P in SOFTAP_AND_P2P, advise in SOFTAP_ONLY
+        assertEquals(
+            SoftApDhcpResetPolicy.ExhaustionAction.SWITCH_TO_P2P,
+            SoftApDhcpResetPolicy.decideOnExhaustion(
+                autoResetEnabled = true,
+                wirelessMode = WirelessMode.SOFTAP_AND_P2P,
+                consecutiveResets = 1,
+                lastResetElapsedMs = 5_000L,
+                nowElapsedMs = 30_000L,
+            ),
+        )
+        assertEquals(
+            SoftApDhcpResetPolicy.ExhaustionAction.ADVISE_MANUAL_RESET,
+            SoftApDhcpResetPolicy.decideOnExhaustion(
+                autoResetEnabled = true,
+                wirelessMode = WirelessMode.SOFTAP_ONLY,
+                consecutiveResets = 1,
+                lastResetElapsedMs = 5_000L,
+                nowElapsedMs = 30_000L,
+            ),
+        )
+        // Cooldown active (even with consecutiveResets = 0) -> do not loop SoftAP resets
+        assertEquals(
+            SoftApDhcpResetPolicy.ExhaustionAction.SWITCH_TO_P2P,
+            SoftApDhcpResetPolicy.decideOnExhaustion(
+                autoResetEnabled = true,
+                wirelessMode = WirelessMode.SOFTAP_AND_P2P,
+                consecutiveResets = 0,
+                lastResetElapsedMs = 10_000L,
+                nowElapsedMs = 20_000L,
+            ),
+        )
+        assertEquals(
+            SoftApDhcpResetPolicy.ExhaustionAction.ADVISE_MANUAL_RESET,
+            SoftApDhcpResetPolicy.decideOnExhaustion(
+                autoResetEnabled = true,
+                wirelessMode = WirelessMode.SOFTAP_ONLY,
+                consecutiveResets = 0,
+                lastResetElapsedMs = 10_000L,
+                nowElapsedMs = 20_000L,
+            ),
+        )
+        // Disabled by user -> skip SoftAP reset and go straight to P2P / advise
+        assertEquals(
+            SoftApDhcpResetPolicy.ExhaustionAction.SWITCH_TO_P2P,
+            SoftApDhcpResetPolicy.decideOnExhaustion(
+                autoResetEnabled = false,
+                wirelessMode = WirelessMode.SOFTAP_AND_P2P,
+                consecutiveResets = 0,
+                lastResetElapsedMs = 0L,
+                nowElapsedMs = 5_000L,
+            ),
+        )
+        assertEquals(
+            SoftApDhcpResetPolicy.ExhaustionAction.ADVISE_MANUAL_RESET,
+            SoftApDhcpResetPolicy.decideOnExhaustion(
+                autoResetEnabled = false,
+                wirelessMode = WirelessMode.SOFTAP_ONLY,
+                consecutiveResets = 0,
+                lastResetElapsedMs = 0L,
+                nowElapsedMs = 5_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun bleWrapV1ServerInfoIncludesExpectDisconnectFalseForOppoCarPlus1734() {
+        val carId = BleBootstrapCrypto.formatCarIdLowerHex(byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0x11, 0x22, 0x33))
+        val phoneId = "oppo_phone_1734"
+        val pin = "654321"
+        val na = ByteArray(32) { (it + 1).toByte() }
+        val nb = ByteArray(32) { (it + 33).toByte() }
+        val iv = ByteArray(12) { (it + 7).toByte() }
+        val clientPlain = """{"id":"$phoneId","model":"OnePlus 13","name":"OnePlus 13","band":1,"mac":"02:00:00:00:00:00","type":1002,"manufactures":"OPPO","channel":36}"""
+        val wrappedClient = BleBootstrapCrypto.encryptClientInfoForTest(
+            plainClientInfoJson = clientPlain,
+            carIdLowerHex = carId,
+            phoneId = phoneId,
+            mode = BleBootstrapCrypto.MODE_PIN,
+            rawIkm = pin.toByteArray(Charsets.UTF_8),
+            na = na,
+            iv = iv,
+        )
+        assertTrue(BleBootstrapCrypto.isEncryptedEnvelope(wrappedClient))
+        val dec = BleBootstrapCrypto.decryptClientInfo(wrappedClient, carId, pin, null)
+        assertTrue(dec is BleBootstrapCrypto.DecryptResult.Success)
+        val success = dec as BleBootstrapCrypto.DecryptResult.Success
+        assertEquals(clientPlain, success.plainJson)
+
+        val serverPlain = """{"name":"LynkcoCarLink","ssid":"Lynkco-5G","psk":"12345678","mac":"aa:bb:cc:11:22:33","freq":5745,"port":"57209","type":1002}"""
+        val wrappedServer = BleBootstrapCrypto.encryptServerInfo(
+            plainServerInfoJson = serverPlain,
+            carIdLowerHex = carId,
+            session = success.session,
+            nbOverride = nb,
+            ivOverride = iv,
+        )
+        // OPPO Car+ v17.34.1 ConnectInfoUtil.java:149 unboxes Boolean expectDisconnect without null-check!
+        assertTrue(wrappedServer.contains("\"expectDisconnect\":false"))
+        val roundTrip = BleBootstrapCrypto.decryptServerInfoForTest(
+            envelopeJson = wrappedServer,
+            carIdLowerHex = carId,
+            expectedMode = BleBootstrapCrypto.MODE_PIN,
+            expectedNa = na,
+            rawIkm = pin.toByteArray(Charsets.UTF_8),
+        )
+        assertEquals(serverPlain, roundTrip)
+
+        // Error envelopes (1001 NEED_PIN / 1002 PIN_MISMATCH) must also carry expectDisconnect:false
+        // for OPPO Car+ v17.34.1 ConnectInfoUtil.java:199!
+        val errNeedPin = BleBootstrapCrypto.buildErrorEnvelope(1001, BleBootstrapCrypto.ERR_MSG_NEED_PIN)
+        assertTrue(errNeedPin.contains("\"expectDisconnect\":false"))
+        assertTrue(errNeedPin.contains("\"code\":1001"))
+
+        // OPPO Car+ v17.34+ AP validation (SSID 9..32B, freq 5150..5925 MHz)
+        assertNull(VendorCompatPolicy.validateOppoCarPlusApInfo("DIRECT-ICCOA-LynkCo", 5745))
+        assertNotNull(VendorCompatPolicy.validateOppoCarPlusApInfo("short", 5745))
+        assertNotNull(VendorCompatPolicy.validateOppoCarPlusApInfo("DIRECT-ICCOA-LynkCo", 2437))
+    }
+
+    @Test
+    fun clusterCruisePolicyCoversNaviOnlyOnConnectAndOnDriving() {
+        // NAVI_ONLY never opens on cruise and auto-closes when nav ends
+        assertFalse(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoOpenForCruise(
+                trigger = com.lynkco.carlink.config.ClusterAutoTrigger.NAVI_ONLY,
+                clusterEnabled = true,
+                autoRoute = true,
+                isDualStream = true,
+                isVideoMapMode = true,
+                sessionConnected = true,
+                speedKmh = 60f,
+            ),
+        )
+        assertTrue(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoCloseOnNaviEnd(
+                com.lynkco.carlink.config.ClusterAutoTrigger.NAVI_ONLY,
+                isVideoMapMode = true,
+            ),
+        )
+
+        // ON_CONNECT opens immediately at 0 km/h in dual-stream VIDEO_MAP, stays open after nav ends
+        assertTrue(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoOpenForCruise(
+                trigger = com.lynkco.carlink.config.ClusterAutoTrigger.ON_CONNECT,
+                clusterEnabled = true,
+                autoRoute = true,
+                isDualStream = true,
+                isVideoMapMode = true,
+                sessionConnected = true,
+                speedKmh = 0f,
+            ),
+        )
+        assertFalse(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoCloseOnNaviEnd(
+                com.lynkco.carlink.config.ClusterAutoTrigger.ON_CONNECT,
+                isVideoMapMode = true,
+            ),
+        )
+        // Never opens in TBT NAVI_CARD mode or 1.x single-stream
+        assertFalse(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoOpenForCruise(
+                trigger = com.lynkco.carlink.config.ClusterAutoTrigger.ON_CONNECT,
+                clusterEnabled = true,
+                autoRoute = true,
+                isDualStream = true,
+                isVideoMapMode = false,
+                sessionConnected = true,
+                speedKmh = 60f,
+            ),
+        )
+
+        // ON_DRIVING requires speedKmh >= 1.0f
+        assertFalse(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoOpenForCruise(
+                trigger = com.lynkco.carlink.config.ClusterAutoTrigger.ON_DRIVING,
+                clusterEnabled = true,
+                autoRoute = true,
+                isDualStream = true,
+                isVideoMapMode = true,
+                sessionConnected = true,
+                speedKmh = 0.4f,
+            ),
+        )
+        assertTrue(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoOpenForCruise(
+                trigger = com.lynkco.carlink.config.ClusterAutoTrigger.ON_DRIVING,
+                clusterEnabled = true,
+                autoRoute = true,
+                isDualStream = true,
+                isVideoMapMode = true,
+                sessionConnected = true,
+                speedKmh = 5.0f,
+            ),
+        )
+        assertFalse(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoCloseOnNaviEnd(
+                com.lynkco.carlink.config.ClusterAutoTrigger.ON_DRIVING,
+                isVideoMapMode = true,
+            ),
+        )
+        // Explicit user dismiss suppresses cruise auto-open even when driving or ON_CONNECT
+        assertFalse(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoOpenForCruise(
+                trigger = com.lynkco.carlink.config.ClusterAutoTrigger.ON_DRIVING,
+                clusterEnabled = true,
+                autoRoute = true,
+                isDualStream = true,
+                isVideoMapMode = true,
+                sessionConnected = true,
+                speedKmh = 60f,
+                suppressedByUser = true,
+            ),
+        )
+        assertFalse(
+            com.lynkco.carlink.cluster.ClusterCruisePolicy.shouldAutoOpenForCruise(
+                trigger = com.lynkco.carlink.config.ClusterAutoTrigger.ON_CONNECT,
+                clusterEnabled = true,
+                autoRoute = true,
+                isDualStream = true,
+                isVideoMapMode = true,
+                sessionConnected = true,
+                speedKmh = 0f,
+                suppressedByUser = true,
+            ),
+        )
+        // Effective desktop mode falls back Scheme 4 -> Scheme 2 on vivo, preserves Scheme 4 on OPPO
+        assertEquals(
+            com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD,
+            IccoaSessionServer.resolveEffectiveDesktopMode(
+                sessionCompat1x = false,
+                preferred = com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP,
+                useVivoSecondaryLauncherSwap = true,
+            ),
+        )
+        assertEquals(
+            com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP,
+            IccoaSessionServer.resolveEffectiveDesktopMode(
+                sessionCompat1x = false,
+                preferred = com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP,
+                useVivoSecondaryLauncherSwap = false,
+            ),
+        )
+    }
 }

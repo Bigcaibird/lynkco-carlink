@@ -32,7 +32,10 @@ import com.lynkco.carlink.R
 import com.lynkco.carlink.carlink.CarLinkManager
 import com.lynkco.carlink.carlink.CarLinkState
 import com.lynkco.carlink.carlink.LinkPhase
+import com.lynkco.carlink.config.ClusterAutoTrigger
 import com.lynkco.carlink.config.ClusterMapMode
+import com.lynkco.carlink.config.ClusterQualityMode
+import com.lynkco.carlink.config.ClusterResolution
 import com.lynkco.carlink.config.ClusterTheme
 import com.lynkco.carlink.config.VivoDesktopMode
 import com.lynkco.carlink.config.WirelessMode
@@ -79,8 +82,11 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
     private lateinit var etCarName: EditText
     private lateinit var rgWirelessMode: RadioGroup
     private lateinit var rgChannel24g: RadioGroup
+    private lateinit var swAutoResetDhcp: Switch
+    private lateinit var btnResetSoftApDhcp: Button
     private lateinit var rgPrimaryFps: RadioGroup
     private lateinit var rgVivoDesktopMode: RadioGroup
+    private var syncingDesktopModeUi = false
     private lateinit var swImmersiveFullscreen: Switch
     private lateinit var swCompat10: Switch
     private lateinit var swAutoStartOnBoot: Switch
@@ -88,8 +94,14 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
     // Settings Tab 1: Cluster
     private lateinit var tvClusterDisplay: TextView
     private lateinit var rgClusterMode: RadioGroup
+    private lateinit var rgClusterAutoTrigger: RadioGroup
     private lateinit var clusterThemeGrid: LinearLayout
     private val themeChipViews = linkedMapOf<ClusterTheme, LinearLayout>()
+    private lateinit var tvClusterQualitySummary: TextView
+    private lateinit var rgClusterQualityMode: RadioGroup
+    private lateinit var clusterManualQualityBox: LinearLayout
+    private lateinit var rgClusterManualRes: RadioGroup
+    private lateinit var rgClusterManualFps: RadioGroup
     private lateinit var swAutoMapCluster: Switch
     private lateinit var swAmapCompat: Switch
     private lateinit var sbClusterZoom: SeekBar
@@ -296,14 +308,33 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
             if (state.activeAppName.isNotEmpty()) " (${state.activeAppName})" else ""
         tvWirelessBandBadge.text = app.carLinkManager.currentBandLabel()
         tvDiagSummary.text = "状态: ${state.phase.label}  |  配对码: ${state.pinCode}  |  模式: ${app.carLinkManager.effectiveVivoDesktopMode().label}  |  副屏: ${state.clusterDisplayLabel}"
-        val scheme3Allowed = !app.carLinkManager.isSessionActive() || app.carLinkManager.isDualStreamSession()
+        val dualVideoAllowed = !app.carLinkManager.isSessionActive() || app.carLinkManager.isDualStreamSession()
+        val rbLauncherCard = findViewById<RadioButton>(R.id.rbVivoLauncherCard)
         val rbFusion = findViewById<RadioButton>(R.id.rbVivoFusionMap)
-        rbFusion.isEnabled = scheme3Allowed
-        rbFusion.alpha = if (scheme3Allowed) 1.0f else 0.45f
-        if (!scheme3Allowed && rbFusion.isChecked) {
-            findViewById<RadioButton>(R.id.rbVivoLauncherCard).isChecked = true
+        val rbLauncherMap = findViewById<RadioButton>(R.id.rbVivoLauncherMap)
+        rbFusion.isEnabled = dualVideoAllowed
+        rbFusion.alpha = if (dualVideoAllowed) 1.0f else 0.45f
+        rbLauncherMap.isEnabled = dualVideoAllowed
+        rbLauncherMap.alpha = if (dualVideoAllowed) 1.0f else 0.45f
+        val targetRadioId = when (app.carLinkManager.effectiveVivoDesktopMode()) {
+            VivoDesktopMode.FUSION_APPS_CLUSTER_MAP -> R.id.rbVivoFusionMap
+            VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP -> R.id.rbVivoLauncherMap
+            VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD -> R.id.rbVivoLauncherCard
+        }
+        if (rgVivoDesktopMode.checkedRadioButtonId != targetRadioId) {
+            syncingDesktopModeUi = true
+            try {
+                when (targetRadioId) {
+                    R.id.rbVivoFusionMap -> rbFusion.isChecked = true
+                    R.id.rbVivoLauncherMap -> rbLauncherMap.isChecked = true
+                    else -> rbLauncherCard.isChecked = true
+                }
+            } finally {
+                syncingDesktopModeUi = false
+            }
         }
         updateModeSummaryText()
+        updateClusterQualityUi()
 
         val active = app.clusterController.isProjectionActive()
         btnToggleCluster.text = if (active) "关闭仪表投地图" else "开启仪表投地图"
@@ -400,6 +431,8 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
         etCarName = findViewById(R.id.etCarName)
         rgWirelessMode = findViewById(R.id.rgWirelessMode)
         rgChannel24g = findViewById(R.id.rgChannel24g)
+        swAutoResetDhcp = findViewById(R.id.swAutoResetDhcp)
+        btnResetSoftApDhcp = findViewById(R.id.btnResetSoftApDhcp)
         rgPrimaryFps = findViewById(R.id.rgPrimaryFps)
         rgVivoDesktopMode = findViewById(R.id.rgVivoDesktopMode)
         swImmersiveFullscreen = findViewById(R.id.swImmersiveFullscreen)
@@ -408,8 +441,14 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
 
         tvClusterDisplay = findViewById(R.id.tvClusterDisplay)
         rgClusterMode = findViewById(R.id.rgClusterMode)
+        rgClusterAutoTrigger = findViewById(R.id.rgClusterAutoTrigger)
         clusterThemeGrid = findViewById(R.id.clusterThemeGrid)
         buildClusterThemeGrid()
+        tvClusterQualitySummary = findViewById(R.id.tvClusterQualitySummary)
+        rgClusterQualityMode = findViewById(R.id.rgClusterQualityMode)
+        clusterManualQualityBox = findViewById(R.id.clusterManualQualityBox)
+        rgClusterManualRes = findViewById(R.id.rgClusterManualRes)
+        rgClusterManualFps = findViewById(R.id.rgClusterManualFps)
         swAutoMapCluster = findViewById(R.id.swAutoMapCluster)
         swAmapCompat = findViewById(R.id.swAmapCompat)
         sbClusterZoom = findViewById(R.id.sbClusterZoom)
@@ -461,14 +500,37 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
             ClusterMapMode.NAVI_CARD -> findViewById<RadioButton>(R.id.rbClusterCard).isChecked = true
         }
 
+        when (p.clusterAutoTrigger) {
+            ClusterAutoTrigger.NAVI_ONLY -> findViewById<RadioButton>(R.id.rbTriggerNaviOnly).isChecked = true
+            ClusterAutoTrigger.ON_CONNECT -> findViewById<RadioButton>(R.id.rbTriggerOnConnect).isChecked = true
+            ClusterAutoTrigger.ON_DRIVING -> findViewById<RadioButton>(R.id.rbTriggerOnDriving).isChecked = true
+        }
+
         refreshClusterThemeSelection(p.clusterTheme)
+
+        when (p.clusterQualityMode) {
+            ClusterQualityMode.AUTO -> findViewById<RadioButton>(R.id.rbClusterQualityAuto).isChecked = true
+            ClusterQualityMode.MANUAL -> findViewById<RadioButton>(R.id.rbClusterQualityManual).isChecked = true
+        }
+        when (p.clusterManualResolution) {
+            ClusterResolution.HD_1920x720 -> findViewById<RadioButton>(R.id.rbClusterRes1920).isChecked = true
+            ClusterResolution.SD_1280x480 -> findViewById<RadioButton>(R.id.rbClusterRes1280).isChecked = true
+        }
+        if (p.clusterManualFps >= 60) {
+            findViewById<RadioButton>(R.id.rbClusterFps60).isChecked = true
+        } else {
+            findViewById<RadioButton>(R.id.rbClusterFps30).isChecked = true
+        }
+        updateClusterQualityUi()
 
         when (p.vivoDesktopMode) {
             VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD -> findViewById<RadioButton>(R.id.rbVivoLauncherCard).isChecked = true
             VivoDesktopMode.FUSION_APPS_CLUSTER_MAP -> findViewById<RadioButton>(R.id.rbVivoFusionMap).isChecked = true
+            VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP -> findViewById<RadioButton>(R.id.rbVivoLauncherMap).isChecked = true
         }
 
         swImmersiveFullscreen.isChecked = p.immersiveFullscreen
+        swAutoResetDhcp.isChecked = p.autoResetSoftApOnDhcpFull
         swAutoMapCluster.isChecked = p.autoRouteMapToCluster
         swAmapCompat.isChecked = p.sendAmapFirstFrameCompat
         swCompat10.isChecked = p.protocolCompat10
@@ -490,6 +552,18 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
         tvClusterOffsetYVal.text = "${p.clusterOffsetY} px"
 
         swClusterVignette.isChecked = p.clusterVignetteEnabled
+    }
+
+    private fun updateClusterQualityUi() {
+        val mode = app.prefs.clusterQualityMode
+        clusterManualQualityBox.visibility = if (mode == ClusterQualityMode.MANUAL) View.VISIBLE else View.GONE
+        val spec = app.carLinkManager.resolveActiveClusterStreamSpec()
+        val tag = if (mode == ClusterQualityMode.AUTO) {
+            if (app.carLinkManager.isActiveBand5Ghz()) "5G 自动" else "2.4G 自动"
+        } else {
+            "手动"
+        }
+        tvClusterQualitySummary.text = "${spec.width}×${spec.height} · ${spec.fps} FPS · ${spec.dpi} DPI（$tag）"
     }
 
     private fun selectTab(activeTab: Int) {
@@ -562,6 +636,32 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
             ImmersiveHelper.apply(this, isChecked)
         }
 
+        swAutoResetDhcp.setOnCheckedChangeListener { _, isChecked ->
+            app.prefs.autoResetSoftApOnDhcpFull = isChecked
+            app.carLinkManager.appendLog("热点 IP 满池自动重置释放 -> ${if (isChecked) "开启" else "关闭"}")
+        }
+
+        btnResetSoftApDhcp.setOnClickListener {
+            if (app.carLinkManager.isSessionActive()) {
+                Toast.makeText(this, "请先断开当前投屏后再重置热点", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (app.prefs.wirelessMode == WirelessMode.P2P_ONLY) {
+                Toast.makeText(this, "当前为仅 P2P 模式，无需重置热点 DHCP", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                Toast.makeText(this, "当前系统版本不支持自动重启热点，请在系统设置手动开关", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val started = app.carLinkManager.manualResetSoftApDhcp()
+            if (started) {
+                Toast.makeText(this, "正在重启车机热点释放 DHCP 地址池…", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "热点正在切换中，请稍候重试", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         rgWirelessMode.setOnCheckedChangeListener { _, checkedId ->
             val mode = when (checkedId) {
                 R.id.rbModeSoftAp -> WirelessMode.SOFTAP_ONLY
@@ -580,6 +680,7 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
             }
             app.carLinkManager.updateWirelessConfig(channel = ch)
             tvWirelessBandBadge.text = app.carLinkManager.currentBandLabel()
+            updateClusterQualityUi()
         }
 
         rgPrimaryFps.setOnCheckedChangeListener { _, checkedId ->
@@ -600,19 +701,80 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
             app.clusterController.setMode(mode)
         }
 
-        rgVivoDesktopMode.setOnCheckedChangeListener { _, checkedId ->
-            val mode = if (checkedId == R.id.rbVivoFusionMap) {
-                VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
+        rgClusterAutoTrigger.setOnCheckedChangeListener { _, checkedId ->
+            val trigger = when (checkedId) {
+                R.id.rbTriggerOnConnect -> ClusterAutoTrigger.ON_CONNECT
+                R.id.rbTriggerOnDriving -> ClusterAutoTrigger.ON_DRIVING
+                else -> ClusterAutoTrigger.NAVI_ONLY
+            }
+            if (app.prefs.clusterAutoTrigger != trigger) {
+                app.clusterController.onClusterAutoTriggerChanged(trigger)
+                Toast.makeText(this, "仪表投屏时机：${trigger.label}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        rgClusterQualityMode.setOnCheckedChangeListener { _, checkedId ->
+            val nextMode = if (checkedId == R.id.rbClusterQualityManual) {
+                ClusterQualityMode.MANUAL
             } else {
-                VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD
+                ClusterQualityMode.AUTO
+            }
+            if (app.prefs.clusterQualityMode != nextMode) {
+                app.prefs.clusterQualityMode = nextMode
+                updateClusterQualityUi()
+                val spec = app.carLinkManager.resolveActiveClusterStreamSpec()
+                app.carLinkManager.appendLog("副屏画质模式 -> ${nextMode.label}（${spec.width}×${spec.height}@${spec.fps}fps, ${spec.dpi}dpi，重连生效）")
+            } else {
+                updateClusterQualityUi()
+            }
+        }
+
+        rgClusterManualRes.setOnCheckedChangeListener { _, checkedId ->
+            val nextRes = if (checkedId == R.id.rbClusterRes1280) {
+                ClusterResolution.SD_1280x480
+            } else {
+                ClusterResolution.HD_1920x720
+            }
+            if (app.prefs.clusterManualResolution != nextRes) {
+                app.prefs.clusterManualResolution = nextRes
+                updateClusterQualityUi()
+                app.carLinkManager.appendLog("手动副屏分辨率 -> ${nextRes.width}×${nextRes.height} (${nextRes.dpi}dpi，重连生效)")
+                Toast.makeText(this, "副屏分辨率已设为 ${nextRes.width}×${nextRes.height}（下次重连生效）", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        rgClusterManualFps.setOnCheckedChangeListener { _, checkedId ->
+            val nextFps = if (checkedId == R.id.rbClusterFps60) 60 else 30
+            if (app.prefs.clusterManualFps != nextFps) {
+                app.prefs.clusterManualFps = nextFps
+                updateClusterQualityUi()
+                app.carLinkManager.appendLog("手动副屏帧率 -> ${nextFps} FPS（重连生效）")
+                Toast.makeText(this, "副屏帧率已设为 ${nextFps} FPS（下次重连生效）", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        rgVivoDesktopMode.setOnCheckedChangeListener { _, checkedId ->
+            if (syncingDesktopModeUi) return@setOnCheckedChangeListener
+            val mode = when (checkedId) {
+                R.id.rbVivoFusionMap -> VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
+                R.id.rbVivoLauncherMap -> VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP
+                else -> VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD
             }
             val applied = app.carLinkManager.setVivoDesktopMode(mode)
-            if (!applied && mode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP) {
+            val effMode = app.carLinkManager.effectiveVivoDesktopMode()
+            if (!applied && mode != VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+                syncingDesktopModeUi = true
                 findViewById<RadioButton>(R.id.rbVivoLauncherCard).isChecked = true
-                Toast.makeText(this, "当前 1.x 协议手机仅支持方案 2，不支持切换到方案 3", Toast.LENGTH_SHORT).show()
+                syncingDesktopModeUi = false
+                Toast.makeText(this, "当前 1.x 协议手机仅支持方案 2，不支持双屏视频流模式", Toast.LENGTH_SHORT).show()
+            } else if (applied && mode == VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP && effMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+                syncingDesktopModeUi = true
+                findViewById<RadioButton>(R.id.rbVivoLauncherCard).isChecked = true
+                syncingDesktopModeUi = false
+                Toast.makeText(this, "vivo 手机不支持方案 4（已自动回退方案 2），仪表真地图请选方案 3", Toast.LENGTH_SHORT).show()
             }
             updateModeSummaryText()
-            if (mode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD || !applied) {
+            if (effMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD || !applied) {
                 findViewById<RadioButton>(R.id.rbClusterCard).isChecked = true
             } else {
                 findViewById<RadioButton>(R.id.rbClusterVideo).isChecked = true
@@ -684,7 +846,7 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
 
         btnToggleCluster.setOnClickListener {
             if (app.clusterController.isProjectionActive()) {
-                app.clusterController.disableClusterProjection()
+                app.clusterController.disableClusterProjection(userInitiated = true)
             } else {
                 app.clusterController.enableClusterProjection("设置页手动触发")
             }

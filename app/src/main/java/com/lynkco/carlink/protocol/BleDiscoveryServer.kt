@@ -383,7 +383,10 @@ class BleDiscoveryServer(
             serialByte.toByte(),                // serial number (1B)
             macBytes[0], macBytes[1], macBytes[2], macBytes[3], macBytes[4], macBytes[5], // carId (6B)
             0x00, 0x01, 0x00, 0x01,             // modelId: vendor_id 0001 + product_id 0001 (4B)
-            0x00, 0x00,                         // vendorData (2B)
+            // Non-zero vendorData (0002): bypasses OPPO/OnePlus Car+ UCarConnectionFlow TestCar
+            // wireless rejection (vendorId=0001 & productId=0001 & vendorData=0000) while avoiding
+            // Car+ dongle whitelist IDs (0001/0005/0007/0008/000b/000c/0015..0100).
+            0x00, 0x02,                         // vendorData (2B)
             (-75).toByte(),                     // rssiThreshold (1B)
         )
         onLog("BLE Advertise ver=${if (compat15) "1.5" else "2.0"} carId=${macBytes.joinToString(":") { "%02X".format(it) }}")

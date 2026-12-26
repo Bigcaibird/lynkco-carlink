@@ -25,6 +25,8 @@ data class NaviSnapshot(
     val title1: String = "",
     val title2: String = "",
     val updatedAtMs: Long = 0L,
+    val appId: Int = 0,
+    val directionIconId: Int = 0,
 ) {
     /**
      * Vivo Jovi InCar frequently emits NOTIFY_NAVIGATION_INFO in pairs: a full TBT packet
@@ -39,11 +41,15 @@ data class NaviSnapshot(
             incoming.operation.isNotBlank() ||
             incoming.where.isNotBlank()
         val incomingIcon = incoming.directionIcon?.takeIf { it.isNotEmpty() }
+        val resolvedAppId = if (incoming.appId > 0) incoming.appId else appId
+        val resolvedIconId = if (incoming.directionIconId > 0) incoming.directionIconId else directionIconId
         return if (incomingHasTurn) {
             incoming.copy(
                 directionIcon = incomingIcon ?: directionIcon,
                 title1 = incoming.title1.ifBlank { title1 },
                 title2 = incoming.title2.ifBlank { title2 },
+                appId = resolvedAppId,
+                directionIconId = resolvedIconId,
             )
         } else {
             copy(
@@ -52,6 +58,8 @@ data class NaviSnapshot(
                 title1 = incoming.title1.ifBlank { title1 },
                 title2 = incoming.title2.ifBlank { title2 },
                 updatedAtMs = incoming.updatedAtMs,
+                appId = resolvedAppId,
+                directionIconId = resolvedIconId,
             )
         }
     }

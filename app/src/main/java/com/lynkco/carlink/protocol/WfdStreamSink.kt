@@ -35,6 +35,7 @@ class WfdStreamSink(
     private val fusionSupportedProvider: () -> Boolean = { true },
     private val useTcpRtpProvider: () -> Boolean = { false },
     private val lowBandwidthClusterProvider: () -> Boolean = { false },
+    private val clusterTargetSizeProvider: (() -> Pair<Int, Int>)? = null,
     private val primaryFpsProvider: () -> Int = { 60 },
     private val onLog: (String) -> Unit,
     private val onStreamState: (Boolean) -> Unit,
@@ -208,8 +209,13 @@ class WfdStreamSink(
         }
     }
 
-    /** Connects as WFD Sink RTSP client to phone's NATIVE_LISTEN port (7236 or 7246). */
-    fun connectToPhoneRtsp(phoneIp: String, forceReconnect: Boolean = false) {
+    /** Connects as WFD Sink RTSP client to phone's NATIVE_LISTEN port (7236, 7237 for OPPO, or 7246 for vivo). */
+    fun connectToPhoneRtsp(
+        phoneIp: String,
+        forceReconnect: Boolean = false,
+        portOverride: Int? = null,
+    ) {
+        val targetPort = portOverride?.takeIf { it > 0 } ?: rtspPort
         if (!running.get()) start()
         if (forceReconnect) {
             resetSession()
@@ -229,9 +235,9 @@ class WfdStreamSink(
                 while (running.get() && attempts < 10) {
                     attempts++
                     try {
-                        onLog("WFD Sink[ch=$channelId] connecting RTSP -> $phoneIp:$rtspPort (try #$attempts)")
+                        onLog("WFD Sink[ch=$channelId] connecting RTSP -> $phoneIp:$targetPort (try #$attempts)")
                         val sock = Socket()
-                        sock.connect(InetSocketAddress(phoneIp, rtspPort), 3000)
+                        sock.connect(InetSocketAddress(phoneIp, targetPort), 3000)
                         sock.tcpNoDelay = true
                         rtspConnecting.set(false)
                         handleRtspClient(sock)
@@ -508,10 +514,19 @@ class WfdStreamSink(
                         body.contains("iccoa_support_fusion")
                     if (includeFusion || channelId == 1) {
                         val isClusterLowBw = channelId == 2 && lowBandwidthClusterProvider()
-                        val dispW = if (isClusterLowBw) 1280 else if (channelId == 1 || width >= 1600) 1920 else width.coerceAtLeast(1280)
-                        val dispH = if (isClusterLowBw) 480 else if (channelId == 1 || width >= 1600) 1080 else height.coerceAtLeast(480)
-                        // Cluster uses lightweight 1280x480 (~30% of 1080p pixels), so honor user's 60/30 FPS
-                        // setting on ch=2 as well to keep high-speed 3D navigation smooth.
+                        val targetSize = if (channelId == 2) clusterTargetSizeProvider?.invoke() else null
+                        val dispW = when {
+                            targetSize != null -> targetSize.first
+                            isClusterLowBw -> 1280
+                            channelId == 1 || width >= 1600 -> 1920
+                            else -> width.coerceAtLeast(1280)
+                        }
+                        val dispH = when {
+                            targetSize != null -> targetSize.second
+                            isClusterLowBw -> 480
+                            channelId == 1 || width >= 1600 -> 1080
+                            else -> height.coerceAtLeast(480)
+                        }
                         val dispFps = primaryFpsProvider().coerceIn(30, 60)
                         append("wfd_car_display_mode: mode=0;display=$dispW:$dispH;dpi=${displayDpiProvider()};fps=$dispFps\r\n")
                     }
@@ -1214,13 +1229,18 @@ class WfdStreamSink(
 
     private fun initCodecLocked(targetSurface: Surface, w: Int, h: Int) {
         val isClusterLowBw = channelId == 2 && lowBandwidthClusterProvider()
-        val codecW = if (isClusterLowBw) 1280 else 1920
-        val codecH = if (isClusterLowBw) 480 else 1080
-        val maxInputSize = if (isClusterLowBw) 512 * 1024 else 2 * 1024 * 1024
+        val targetSize = if (channelId == 2) clusterTargetSizeProvider?.invoke() else null
+        val codecW = targetSize?.first ?: if (isClusterLowBw) 1280 else 1920
+        val codecH = targetSize?.second ?: if (isClusterLowBw) 480 else 1080
+        val maxInputSize = when {
+            codecW <= 1280 -> 512 * 1024
+            channelId == 2 && codecH <= 720 -> 1536 * 1024
+            else -> 2 * 1024 * 1024
+        }
         val targetFps = primaryFpsProvider().coerceIn(30, 60)
         // Avoid Short.MAX_VALUE (32767) which exhausts MSM8996 Venus VDEC concurrent budget and
         // causes ch=2 to fail with 0xfffffff4 (ENOMEM) while ch=1 is active.
-        val operatingRate = if (isClusterLowBw) targetFps else (targetFps * 2).coerceAtMost(120)
+        val operatingRate = if (channelId == 2 && codecH <= 720) targetFps else (targetFps * 2).coerceAtMost(120)
         val attempts = listOf(
             Triple("hw-lowlat", null as String?, true),
             Triple("hw-std", null as String?, false),

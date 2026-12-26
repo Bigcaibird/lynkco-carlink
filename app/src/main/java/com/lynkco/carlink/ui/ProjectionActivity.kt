@@ -383,17 +383,21 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         val showFusionUi = (isDualStream && isScheme3) || (!isDualStream && canUseFusionApps)
 
         btnVivoModeSwitch = Button(this).apply {
-            text = if (isScheme3) "切方案2" else "切方案3"
+            text = nextModeLabel(app.carLinkManager.effectiveVivoDesktopMode())
             visibility = if (isDualStream) View.VISIBLE else View.GONE
             stylePillButton(this)
             layoutParams = btnParams
             setOnClickListener {
-                val next = if (app.prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
-                    VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
-                } else {
-                    VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD
+                val isVivo = com.lynkco.carlink.protocol.VendorCompatPolicy.usesVivoSecondaryLauncherSwap(
+                    app.carLinkManager.currentPhoneVendor(),
+                )
+                val next = when (app.carLinkManager.effectiveVivoDesktopMode()) {
+                    VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD ->
+                        if (isVivo) VivoDesktopMode.FUSION_APPS_CLUSTER_MAP else VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP
+                    VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP -> VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
+                    VivoDesktopMode.FUSION_APPS_CLUSTER_MAP -> VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD
                 }
-                if (next == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+                if (next != VivoDesktopMode.FUSION_APPS_CLUSTER_MAP) {
                     fusionDrawer.visibility = View.GONE
                     autoOpenedFusionForMode = false
                 } else {
@@ -402,7 +406,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                     autoOpenedFusionForMode = true
                 }
                 app.carLinkManager.setVivoDesktopMode(next)
-                btnVivoModeSwitch.text = if (next == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP) "切方案2" else "切方案3"
+                btnVivoModeSwitch.text = nextModeLabel(app.carLinkManager.effectiveVivoDesktopMode())
                 btnFusionDrawer.visibility = if (next == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP) View.VISIBLE else View.GONE
                 closeFloatingMenu()
             }
@@ -424,9 +428,9 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
             layoutParams = btnParams
             setOnClickListener {
                 if (app.clusterController.isProjectionActive()) {
-                    app.clusterController.disableClusterProjection()
+                    app.clusterController.disableClusterProjection(userInitiated = true)
                 } else {
-                    val mode = if (app.prefs.vivoDesktopMode == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
+                    val mode = if (app.carLinkManager.effectiveVivoDesktopMode() == VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD) {
                         ClusterMapMode.NAVI_CARD
                     } else {
                         ClusterMapMode.VIDEO_MAP
@@ -464,7 +468,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                 fusionDrawer.visibility = View.GONE
                 tunePanel.visibility = View.GONE
                 app.carLinkManager.setVivoDesktopMode(VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD)
-                btnVivoModeSwitch.text = "切方案3"
+                btnVivoModeSwitch.text = nextModeLabel(app.carLinkManager.effectiveVivoDesktopMode())
                 btnFusionDrawer.visibility = View.GONE
                 closeFloatingMenu()
             }
@@ -794,7 +798,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
             textSize = 15f
         }
         val tvBadge = TextView(this).apply {
-            text = "vivo 融合小屏主页"
+            text = "CarLink 融合应用主页"
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 12f
             setPadding(dpInt(10), dpInt(3), dpInt(10), dpInt(3))
@@ -856,7 +860,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                 fusionDrawer.visibility = View.GONE
                 tunePanel.visibility = View.GONE
                 app.carLinkManager.setVivoDesktopMode(VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD)
-                btnVivoModeSwitch.text = "切方案3"
+                btnVivoModeSwitch.text = nextModeLabel(app.carLinkManager.effectiveVivoDesktopMode())
                 btnFusionDrawer.visibility = View.GONE
             }
         }
@@ -865,7 +869,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
             styleSideBtn(this)
             setOnClickListener {
                 if (app.clusterController.isProjectionActive()) {
-                    app.clusterController.disableClusterProjection()
+                    app.clusterController.disableClusterProjection(userInitiated = true)
                 } else {
                     app.clusterController.setMode(ClusterMapMode.VIDEO_MAP)
                     app.clusterController.enableClusterProjection("小屏主页一键投仪表")
@@ -1225,13 +1229,25 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         return drawer
     }
 
+    private fun nextModeLabel(mode: VivoDesktopMode): String {
+        val isVivo = com.lynkco.carlink.protocol.VendorCompatPolicy.usesVivoSecondaryLauncherSwap(
+            app.carLinkManager.currentPhoneVendor(),
+        )
+        return when (mode) {
+            VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD -> if (isVivo) "切方案3" else "切方案4"
+            VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP -> "切方案3"
+            VivoDesktopMode.FUSION_APPS_CLUSTER_MAP -> "切方案2"
+        }
+    }
+
     private fun populateFusionGrid(apps: List<IccoaProto.PhoneAppInfo>) {
-        val isScheme3 = app.prefs.vivoDesktopMode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
+        val effMode = app.carLinkManager.effectiveVivoDesktopMode()
+        val isScheme3 = effMode == VivoDesktopMode.FUSION_APPS_CLUSTER_MAP
         val isDualStream = app.carLinkManager.isDualStreamSession()
         val canUseFusionApps = isDualStream || app.carLinkManager.supportsCenterFusionApps()
         val showFusionUi = (isDualStream && isScheme3) || (!isDualStream && canUseFusionApps)
         btnVivoModeSwitch.visibility = if (isDualStream) View.VISIBLE else View.GONE
-        btnVivoModeSwitch.text = if (isScheme3) "切方案2" else "切方案3"
+        btnVivoModeSwitch.text = nextModeLabel(effMode)
         btnFusionDrawer.visibility = if (showFusionUi) View.VISIBLE else View.GONE
         btnFusionDrawer.text = if (apps.isNotEmpty()) "融合应用(${apps.size})" else "融合应用"
         if (!showFusionUi) {
@@ -1255,6 +1271,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                 app.carLinkManager.invokeFusionApp(item)
             }
         }
+        onStateChanged(app.carLinkManager.state)
     }
 
     private fun populateAppGrid(
@@ -1404,10 +1421,12 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         val isLandscapeAppActive = state.centerAppPkg.isNotBlank() &&
             !state.centerAppPkg.contains("mirror", ignoreCase = true) &&
             !isRotatedByMeta && !isNativePortraitBuffer && !isRotatedPortraitBuffer
-        // Default Scheme 3 home screen: pure Fusion Apps desktop (phone mirror hidden unless toggled)
-        val isPortraitSplit = isScheme3Mode && !isLandscapeAppActive
+        // Default Scheme 3 home screen: pure Fusion Apps desktop once phone apps are available.
+        // While fusionApps is still empty (e.g. OPPO Car+ native desktop or pre-sync), NEVER cover
+        // the live ch=7236 video stream with an empty dark-gray screen.
+        val isPortraitSplit = isScheme3Mode && !isLandscapeAppActive && app.carLinkManager.fusionApps.isNotEmpty()
         if (::btnPhoneMirrorToggle.isInitialized) {
-            btnPhoneMirrorToggle.visibility = if (isScheme3Mode) View.VISIBLE else View.GONE
+            btnPhoneMirrorToggle.visibility = if (isPortraitSplit) View.VISIBLE else View.GONE
         }
         val effectiveRotation = when {
             isRotatedByMeta -> state.centerVideoRotation
@@ -1455,7 +1474,12 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         when (state.videoTarget) {
             VideoTarget.CLUSTER -> {
                 tvOverlayHint.visibility = if (showOverlayHint) View.VISIBLE else View.GONE
-                tvOverlayHint.text = "双路流投屏中：中控(7236) + 仪表地图(7246)"
+                val secPort = app.carLinkManager.activeSecondaryRtspPort()
+                tvOverlayHint.text = if (app.carLinkManager.isSwappedClusterMapMode()) {
+                    "双路流投屏中：中控桌面($secPort) + 仪表地图(7236)"
+                } else {
+                    "双路流投屏中：中控(7236) + 仪表地图($secPort)"
+                }
             }
             VideoTarget.CENTER -> {
                 tvOverlayHint.visibility = if (showOverlayHint) View.VISIBLE else View.GONE

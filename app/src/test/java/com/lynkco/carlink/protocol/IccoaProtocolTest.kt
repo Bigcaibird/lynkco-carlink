@@ -800,6 +800,20 @@ class IccoaProtocolTest {
                 preferred = com.lynkco.carlink.config.VivoDesktopMode.FUSION_APPS_CLUSTER_MAP,
             ),
         )
+        assertEquals(
+            com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD,
+            IccoaSessionServer.resolveEffectiveDesktopMode(
+                sessionCompat1x = true,
+                preferred = com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP,
+            ),
+        )
+        assertEquals(
+            com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP,
+            IccoaSessionServer.resolveEffectiveDesktopMode(
+                sessionCompat1x = false,
+                preferred = com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP,
+            ),
+        )
         // Center single-screen fusion apps depend on APP_FULLSCREEN_CAST (0x4), not 0x800
         assertTrue(IccoaSessionServer.supportsCenterFusionApps(0x5)) // Xiaomi 1.x: 0x1 | 0x4
         assertTrue(IccoaSessionServer.supportsCenterFusionApps(IccoaProto.WorkModes.LYNKCO_DUAL_STREAM_DEFAULT))
@@ -889,5 +903,48 @@ class IccoaProtocolTest {
         assertTrue(resp.contains("hidc_cap_list=none;port=4321"))
         assertTrue(resp.contains("wfd_car_display_mode: mode=0;display=1920:1080;dpi=240;fps=60"))
         assertFalse(resp.contains("iccoa_support_fusion"))
+    }
+
+    @Test
+    fun decodeNavigationInfoAndMergePreservesAppIdAndIconId() {
+        val iconBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        val payload = ProtoWire.Writer().apply {
+            writeBool(1, true)
+            writeBytes(2, iconBytes)
+            writeString(3, "350")
+            writeString(4, "米")
+            writeString(5, "前方右转")
+            writeString(6, "进入 申昆路")
+            writeString(7, "距目的地 4.2 公里")
+            writeString(8, "预计 12 分钟到达")
+            writeInt32(9, 108)
+            writeInt32(10, 3)
+        }.toByteArray()
+
+        val first = IccoaProto.decodeNavigationInfo(payload)
+        assertTrue(first.navigating)
+        assertArrayEquals(iconBytes, first.directionIcon)
+        assertEquals("350", first.distance)
+        assertEquals("米", first.distanceUnit)
+        assertEquals("前方右转", first.operation)
+        assertEquals("进入 申昆路", first.where)
+        assertEquals("距目的地 4.2 公里", first.title1)
+        assertEquals("预计 12 分钟到达", first.title2)
+        assertEquals(108, first.appId)
+        assertEquals(3, first.directionIconId)
+
+        // Status/ETA-only follow-up packet (common on vivo Jovi InCar) should preserve TBT fields
+        val etaOnlyPayload = ProtoWire.Writer().apply {
+            writeBool(1, true)
+            writeString(8, "预计 11 分钟到达")
+        }.toByteArray()
+        val merged = first.mergeWith(IccoaProto.decodeNavigationInfo(etaOnlyPayload))
+        assertTrue(merged.navigating)
+        assertEquals("350", merged.distance)
+        assertEquals("前方右转", merged.operation)
+        assertEquals("预计 11 分钟到达", merged.title2)
+        assertEquals(108, merged.appId)
+        assertEquals(3, merged.directionIconId)
+        assertArrayEquals(iconBytes, merged.directionIcon)
     }
 }

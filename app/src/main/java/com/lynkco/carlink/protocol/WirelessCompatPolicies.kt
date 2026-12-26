@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.provider.Settings
 import android.util.Base64
+import com.lynkco.carlink.config.WirelessMode
 import java.io.File
 import java.net.Inet6Address
 import java.net.NetworkInterface
@@ -291,7 +292,7 @@ object SoftApNetworkPolicy {
     private val PREFERRED_PREFIXES = listOf("ap", "swlan", "softap", "wlan")
     private val EXCLUDED_PREFIXES = listOf(
         "p2p-", "tun", "dummy", "apcli", "sta", "seth_lte",
-        "eth", "rndis", "rmnet", "ccmni", "usb", "veth", "bridge",
+        "eth", "rndis", "rmnet", "ccmni", "usb", "veth", "bridge", "br",
     )
 
     fun pickApInterface(
@@ -395,5 +396,244 @@ object ScreenSizePolicy {
         if (nowW <= 0 || nowH <= 0) return false
         if (initW <= 0 || initH <= 0) return true
         return nowW != initW || nowH != initH
+    }
+}
+
+/**
+ * Android 9 (API 28) / Lynk&Co 820A SoftAP state-machine guard and self-healing policy.
+ *
+ * Root cause prevented: calling `IConnectivityManager.startTethering(0)` while `SoftApManager`
+ * is already in `WIFI_AP_STATE_ENABLING (12)` causes Android 9 `WifiStateMachinePrime` to fire
+ * `CMD_AP_STOPPED` and poison `mWifiApState = 14 (WIFI_AP_STATE_FAILED)` with an orphaned
+ * `SoftApManager`, blocking even manual Settings toggles until Wi-Fi STA is toggled ON -> OFF.
+ */
+object SoftApStatePolicy {
+    const val AP_STATE_DISABLING = 10
+    const val AP_STATE_DISABLED = 11
+    const val AP_STATE_ENABLING = 12
+    const val AP_STATE_ENABLED = 13
+    const val AP_STATE_FAILED = 14
+    const val FAILED_RECOVERY_COOLDOWN_MS = 30_000L
+
+    enum class Action {
+        REUSE_RUNNING,
+        WAIT_ENABLING,
+        WAIT_DISABLING,
+        START_FRESH,
+        RECOVER_FROM_FAILED,
+    }
+
+    fun decideAction(apState: Int): Action = when (apState) {
+        AP_STATE_ENABLED -> Action.REUSE_RUNNING
+        AP_STATE_ENABLING -> Action.WAIT_ENABLING
+        AP_STATE_DISABLING -> Action.WAIT_DISABLING
+        AP_STATE_FAILED -> Action.RECOVER_FROM_FAILED
+        else -> Action.START_FRESH
+    }
+
+    fun isCachedSystemSoftApValid(apState: Int, softApIpv4: String?): Boolean {
+        if (apState == -1) return true
+        if (apState != AP_STATE_ENABLED) return false
+        return softApIpv4 == null || isPlausibleSoftApIpv4(softApIpv4)
+    }
+
+    fun isPlausibleSoftApIpv4(ip: String?): Boolean {
+        val trimmed = ip?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        // Reject Lynk&Co internal bridge br0 (198.18.x.x) and IPv4 link-local (169.254.x.x)
+        if (trimmed.startsWith("198.18.") || trimmed.startsWith("169.254.")) return false
+        return trimmed.startsWith("192.168.") || trimmed.startsWith("10.") || trimmed.startsWith("172.")
+    }
+
+    fun canAttemptFailedRecovery(lastRecoveryElapsedMs: Long, nowElapsedMs: Long): Boolean {
+        if (lastRecoveryElapsedMs <= 0L) return true
+        return (nowElapsedMs - lastRecoveryElapsedMs) >= FAILED_RECOVERY_COOLDOWN_MS
+    }
+}
+
+/**
+ * Policy for handling SoftAP BLE-to-TCP stalls on Lynk&Co 820A (`wlan0` / `192.168.5.1/28`).
+ *
+ * Root cause observed on Xiaomi 17 Pro (HyperOS 4): CarWith connects to the car's SoftAP via
+ * `WifiP2pManager.connect()` (`p2p-wlan0-0`), associates at L2, and even passes IPv6 NS, yet
+ * IPv4 DHCP can silently stall (~8.6–8.8s timeout -> disassociate) WITHOUT `dnsmasq` ever
+ * logging `"no address available"`. When that happens in [WirelessMode.SOFTAP_AND_P2P], we
+ * automatically fail over to a real Wi-Fi Direct P2P GO (`192.168.49.1/24`, `type=1001`).
+ */
+object SoftApDhcpFailoverPolicy {
+    const val DNSMASQ_CHECK_DELAY_MS = 5_000L
+    const val STALL_CHECK_DELAY_MS = 11_000L
+
+    enum class StallAction {
+        NONE,
+        SWITCH_TO_P2P,
+        ADVISE_SWITCH_MODE,
+    }
+
+    fun decideOnStall(
+        wirelessMode: WirelessMode,
+        vendor: PhoneVendor,
+        consecutiveSoftApStalls: Int,
+    ): StallAction {
+        if (consecutiveSoftApStalls <= 0) return StallAction.NONE
+        val threshold = if (vendor == PhoneVendor.XIAOMI) 1 else 2
+        if (consecutiveSoftApStalls < threshold) return StallAction.NONE
+        return when (wirelessMode) {
+            WirelessMode.SOFTAP_AND_P2P -> StallAction.SWITCH_TO_P2P
+            WirelessMode.SOFTAP_ONLY -> StallAction.ADVISE_SWITCH_MODE
+            WirelessMode.P2P_ONLY -> StallAction.NONE
+        }
+    }
+}
+
+/**
+ * Lynk&Co 820A (Broadcom/LGE `vendor.lge.hostapd.txopcheck`) SoftAP RF health detector.
+ *
+ * Root cause observed on 820A after app update / boot `startTethering(0)`:
+ * `SoftApManager` reports `StartedState` (`apState=13`, `wlan0=192.168.5.1/28`), yet `hostapd`
+ * enters a zombie RF state logging `chnaim stats : chanspec=0xd095 txop=0 bgnoise=0` (or `txop=1`)
+ * every ~300ms with 0 stations able to associate until SoftAP is cycled OFF -> ON (after which
+ * `hostapd` logs `txop=99..100 bgnoise=-80..-92` every 2s and phones connect in <1s).
+ */
+object HostapdRfHealthPolicy {
+    const val POST_START_CHECK_DELAY_MS = 3_500L
+    const val CYCLE_COOLDOWN_MS = 20_000L
+    const val MAX_AUTO_CYCLES = 2
+    const val DEAD_RF_MAX_TXOP = 5
+    const val MIN_CONSECUTIVE_DEAD_SAMPLES = 2
+
+    private val CHNAIM_REGEX = Regex(
+        """chnaim stats\s*:\s*chanspec=\S+\s+txop=(-?\d+)\s+bgnoise=(-?\d+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    // Matches `logcat -v epoch` prefix: "1798245372.978 15288 15288 W hostapd :"
+    private val EPOCH_PREFIX_REGEX = Regex("""^\s*(\d+\.\d+)\s+(\d+)\s+\d+\s+[VDIWEFA]\b""")
+    // Matches standard `threadtime` prefix: "12-26 08:36:12.978 15288 15288 W hostapd :"
+    private val THREADTIME_PID_REGEX = Regex("""^\s*\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\b""")
+
+    enum class RfHealth {
+        HEALTHY,
+        DEAD_RF,
+        UNKNOWN,
+    }
+
+    data class ChnaimSample(
+        val txop: Int,
+        val bgnoise: Int,
+        val epochSec: Double = 0.0,
+        val pid: Int = 0,
+    ) {
+        val isDeadRf: Boolean get() = bgnoise == 0 && txop in 0..DEAD_RF_MAX_TXOP
+        val isHealthy: Boolean get() = bgnoise < 0 || txop >= 10
+    }
+
+    data class HealthSnapshot(
+        val health: RfHealth,
+        val latestPid: Int = 0,
+    )
+
+    fun parseSamples(logcatText: String): List<ChnaimSample> {
+        if (logcatText.isBlank()) return emptyList()
+        val out = ArrayList<ChnaimSample>()
+        for (line in logcatText.lineSequence()) {
+            val m = CHNAIM_REGEX.find(line) ?: continue
+            val txop = m.groupValues[1].toIntOrNull() ?: continue
+            val bgnoise = m.groupValues[2].toIntOrNull() ?: continue
+            var epochSec = 0.0
+            var pid = 0
+            val em = EPOCH_PREFIX_REGEX.find(line)
+            if (em != null) {
+                epochSec = em.groupValues[1].toDoubleOrNull() ?: 0.0
+                pid = em.groupValues[2].toIntOrNull() ?: 0
+            } else {
+                val tm = THREADTIME_PID_REGEX.find(line)
+                if (tm != null) {
+                    pid = tm.groupValues[1].toIntOrNull() ?: 0
+                }
+            }
+            out.add(ChnaimSample(txop = txop, bgnoise = bgnoise, epochSec = epochSec, pid = pid))
+        }
+        return out
+    }
+
+    /**
+     * Evaluates `hostapd` `chnaim stats` logcat lines while filtering out stale samples from
+     * previous `hostapd` instances (`epochSec < minEpochSec` or `pid == excludePid`).
+     */
+    fun evaluateLogcatSnapshot(
+        logcatText: String,
+        minEpochSec: Double = 0.0,
+        excludePid: Int = 0,
+    ): HealthSnapshot {
+        val samples = parseSamples(logcatText).filter { sample ->
+            val afterMinEpoch = minEpochSec <= 0.0 || sample.epochSec <= 0.0 || sample.epochSec >= minEpochSec
+            val notExcludedPid = excludePid <= 0 || sample.pid <= 0 || sample.pid != excludePid
+            afterMinEpoch && notExcludedPid
+        }
+        if (samples.size < MIN_CONSECUTIVE_DEAD_SAMPLES) {
+            return HealthSnapshot(RfHealth.UNKNOWN, latestPid = samples.lastOrNull()?.pid ?: 0)
+        }
+        val latest = samples.last()
+        if (latest.isHealthy) {
+            return HealthSnapshot(RfHealth.HEALTHY, latestPid = latest.pid)
+        }
+        val tail = samples.takeLast(MIN_CONSECUTIVE_DEAD_SAMPLES)
+        if (tail.all { it.isDeadRf }) {
+            return HealthSnapshot(RfHealth.DEAD_RF, latestPid = latest.pid)
+        }
+        return HealthSnapshot(RfHealth.UNKNOWN, latestPid = latest.pid)
+    }
+
+    fun evaluateLogcat(
+        logcatText: String,
+        minEpochSec: Double = 0.0,
+        excludePid: Int = 0,
+    ): RfHealth = evaluateLogcatSnapshot(logcatText, minEpochSec, excludePid).health
+
+    fun canAttemptDeadRfCycle(
+        lastCycleElapsedMs: Long,
+        nowElapsedMs: Long,
+        consecutiveCycles: Int,
+    ): Boolean {
+        if (consecutiveCycles >= MAX_AUTO_CYCLES) return false
+        if (lastCycleElapsedMs <= 0L) return true
+        return (nowElapsedMs - lastCycleElapsedMs) >= CYCLE_COOLDOWN_MS
+    }
+}
+
+/**
+ * Policy for handling 820A SoftAP 13-IP DHCP pool exhaustion (`dnsmasq: no address available`).
+ *
+ * Verified on 820A Android 9 (`netd` launches `dnsmasq` without `--dhcp-leasefile`):
+ * all 13 leases (`192.168.5.2..14`) live purely in `dnsmasq` process memory. Cycling SoftAP
+ * (`stopTethering(0)` -> wait DISABLED -> `startTethering(0)`) sends `SIGTERM` to `dnsmasq`,
+ * immediately freeing all 13 IPs while keeping the phone on fast 5GHz CH149 SoftAP.
+ */
+object SoftApDhcpResetPolicy {
+    const val RESET_COOLDOWN_MS = 20_000L
+    const val MAX_AUTO_RESETS_BEFORE_P2P = 1
+
+    enum class ExhaustionAction {
+        RESET_SOFTAP_DHCP,
+        SWITCH_TO_P2P,
+        ADVISE_MANUAL_RESET,
+    }
+
+    fun decideOnExhaustion(
+        autoResetEnabled: Boolean,
+        wirelessMode: WirelessMode,
+        consecutiveResets: Int,
+        lastResetElapsedMs: Long,
+        nowElapsedMs: Long,
+    ): ExhaustionAction {
+        val cooldownReady = lastResetElapsedMs <= 0L || (nowElapsedMs - lastResetElapsedMs) >= RESET_COOLDOWN_MS
+        if (autoResetEnabled && consecutiveResets < MAX_AUTO_RESETS_BEFORE_P2P && cooldownReady) {
+            return ExhaustionAction.RESET_SOFTAP_DHCP
+        }
+        return if (wirelessMode == WirelessMode.SOFTAP_AND_P2P) {
+            ExhaustionAction.SWITCH_TO_P2P
+        } else {
+            ExhaustionAction.ADVISE_MANUAL_RESET
+        }
     }
 }

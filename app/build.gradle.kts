@@ -21,8 +21,8 @@ android {
         applicationId = "com.lynkco.carlink"
         minSdk = 28
         targetSdk = 28
-        versionCode = 14
-        versionName = "0.1.4"
+        versionCode = 22
+        versionName = "0.1.12"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

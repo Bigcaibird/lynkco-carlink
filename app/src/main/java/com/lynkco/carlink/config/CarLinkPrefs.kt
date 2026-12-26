@@ -45,15 +45,100 @@ enum class WirelessMode(val label: String) {
 }
 
 enum class VivoDesktopMode(val label: String) {
-    /** 方案 2：中控跑完整横屏 vivo 智能车载桌面 (ch=7246)，仪表显示领克导航卡（锁屏/切微信常显） */
+    /** 方案 2：中控跑完整横屏车载桌面 (vivo ch=7246 / OPPO ch=7236)，仪表显示领克导航卡（锁屏/切微信常显） */
     CAR_LAUNCHER_NAVI_CARD("智能车载桌面 + 仪表导航卡"),
 
-    /** 方案 3：中控提供真图标融合应用面板 (ch=7236)，仪表独占真虚拟屏高德地图 (ch=7246) */
-    FUSION_APPS_CLUSTER_MAP("融合应用桌面 + 仪表独立高德");
+    /** 方案 3：中控提供真图标融合应用面板 (ch=7236)，仪表独占真虚拟屏高德地图 (vivo ch=7246 / OPPO ch=7237) */
+    FUSION_APPS_CLUSTER_MAP("融合应用桌面 + 仪表独立高德"),
+
+    /** 方案 4：仅 OPPO/一加 Car+ —— 中控原生 Car+ 桌面 (7236) + 仪表独立地图 (7237)；vivo 因 Jovi 内嵌屏独占高德单实例自动回退方案 2 */
+    CAR_LAUNCHER_CLUSTER_MAP("车载桌面 + 仪表独立地图（仅 OPPO/一加）");
 
     companion object {
         fun fromName(name: String?): VivoDesktopMode =
             values().firstOrNull { it.name == name } ?: CAR_LAUNCHER_NAVI_CARD
+    }
+}
+
+enum class ClusterAutoTrigger(val label: String) {
+    /** 仅手机发起路线导航时自动开启仪表投屏，导航结束自动收起 */
+    NAVI_ONLY("仅导航时"),
+
+    /** CarLink 2.0 双流连接成功后即常显仪表高德地图（支持全时巡航），导航结束也不收起 */
+    ON_CONNECT("连接即常显（全时巡航）"),
+
+    /** 依托 820A 实时车速（speedKmh >= 1）自动开启仪表高德地图巡航，发起导航同样触发 */
+    ON_DRIVING("车速 > 0（行车巡航）");
+
+    companion object {
+        fun fromName(name: String?): ClusterAutoTrigger =
+            values().firstOrNull { it.name == name } ?: NAVI_ONLY
+    }
+}
+
+enum class ClusterQualityMode(val label: String) {
+    /** 自动：5GHz 下使用仪表原生 1920×720@30fps（240dpi），2.4GHz 自动降为 1280×480@30fps（160dpi）防花屏 */
+    AUTO("自动（推荐）"),
+
+    /** 手动：用户自行指定副屏分辨率与帧率 */
+    MANUAL("手动自定义");
+
+    companion object {
+        fun fromName(name: String?): ClusterQualityMode =
+            values().firstOrNull { it.name == name } ?: AUTO
+    }
+}
+
+enum class ClusterResolution(
+    val width: Int,
+    val height: Int,
+    val dpi: Int,
+    val label: String,
+) {
+    HD_1920x720(1920, 720, 240, "1920×720（原生超清）"),
+    SD_1280x480(1280, 480, 160, "1280×480（流畅省带宽）");
+
+    companion object {
+        fun fromName(name: String?): ClusterResolution =
+            values().firstOrNull { it.name == name } ?: HD_1920x720
+    }
+}
+
+data class ClusterStreamSpec(
+    val width: Int,
+    val height: Int,
+    val dpi: Int,
+    val fps: Int,
+) {
+    companion object {
+        fun resolve(
+            is5Ghz: Boolean,
+            mode: ClusterQualityMode,
+            manualResolution: ClusterResolution,
+            manualFps: Int,
+        ): ClusterStreamSpec = when (mode) {
+            ClusterQualityMode.AUTO -> if (is5Ghz) {
+                ClusterStreamSpec(
+                    width = ClusterResolution.HD_1920x720.width,
+                    height = ClusterResolution.HD_1920x720.height,
+                    dpi = ClusterResolution.HD_1920x720.dpi,
+                    fps = 30,
+                )
+            } else {
+                ClusterStreamSpec(
+                    width = ClusterResolution.SD_1280x480.width,
+                    height = ClusterResolution.SD_1280x480.height,
+                    dpi = ClusterResolution.SD_1280x480.dpi,
+                    fps = 30,
+                )
+            }
+            ClusterQualityMode.MANUAL -> ClusterStreamSpec(
+                width = manualResolution.width,
+                height = manualResolution.height,
+                dpi = manualResolution.dpi,
+                fps = if (manualFps >= 60) 60 else 30,
+            )
+        }
     }
 }
 
@@ -163,6 +248,30 @@ class CarLinkPrefs(context: Context) {
         get() = sp.getBoolean(KEY_IMMERSIVE_FULLSCREEN, true)
         set(value) = sp.edit().putBoolean(KEY_IMMERSIVE_FULLSCREEN, value).apply()
 
+    /** 检测到 820A 热点 13 IP DHCP 地址池耗尽时，优先自动重启热点释放内存租约（默认开启） */
+    var autoResetSoftApOnDhcpFull: Boolean
+        get() = sp.getBoolean(KEY_AUTO_RESET_SOFTAP_DHCP, true)
+        set(value) = sp.edit().putBoolean(KEY_AUTO_RESET_SOFTAP_DHCP, value).apply()
+
+    /** 副屏画质模式：自动（5G 原生 1920×720@30 / 2.4G 1280×480@30）或手动 */
+    var clusterQualityMode: ClusterQualityMode
+        get() = ClusterQualityMode.fromName(sp.getString(KEY_CLUSTER_QUALITY_MODE, ClusterQualityMode.AUTO.name))
+        set(value) = sp.edit().putString(KEY_CLUSTER_QUALITY_MODE, value.name).apply()
+
+    /** 手动模式下的副屏分辨率 */
+    var clusterManualResolution: ClusterResolution
+        get() = ClusterResolution.fromName(sp.getString(KEY_CLUSTER_MANUAL_RES, ClusterResolution.HD_1920x720.name))
+        set(value) = sp.edit().putString(KEY_CLUSTER_MANUAL_RES, value.name).apply()
+
+    /** 手动模式下的副屏帧率（30 / 60） */
+    var clusterManualFps: Int
+        get() = sp.getInt(KEY_CLUSTER_MANUAL_FPS, 30).let { if (it >= 60) 60 else 30 }
+        set(value) = sp.edit().putInt(KEY_CLUSTER_MANUAL_FPS, if (value >= 60) 60 else 30).apply()
+
+    var clusterAutoTrigger: ClusterAutoTrigger
+        get() = ClusterAutoTrigger.fromName(sp.getString(KEY_CLUSTER_AUTO_TRIGGER, ClusterAutoTrigger.NAVI_ONLY.name))
+        set(value) = sp.edit().putString(KEY_CLUSTER_AUTO_TRIGGER, value.name).apply()
+
     fun resetClusterViewport() {
         clusterZoomPercent = DEFAULT_CLUSTER_ZOOM
         clusterOffsetX = DEFAULT_CLUSTER_OFFSET_X
@@ -186,8 +295,13 @@ class CarLinkPrefs(context: Context) {
         appendLine("clusterOffsetX=$clusterOffsetX")
         appendLine("clusterOffsetY=$clusterOffsetY")
         appendLine("clusterVignetteEnabled=$clusterVignetteEnabled")
+        appendLine("clusterQualityMode=$clusterQualityMode")
+        appendLine("clusterManualResolution=$clusterManualResolution")
+        appendLine("clusterManualFps=$clusterManualFps")
+        appendLine("clusterAutoTrigger=$clusterAutoTrigger")
         appendLine("protocolCompat10=$protocolCompat10")
         appendLine("autoStartOnBoot=$autoStartOnBoot")
+        appendLine("autoResetSoftApOnDhcpFull=$autoResetSoftApOnDhcpFull")
         appendLine("nightMode=$nightMode")
     }
 
@@ -215,6 +329,11 @@ class CarLinkPrefs(context: Context) {
         private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
         private const val KEY_NIGHT_MODE = "night_mode"
         private const val KEY_IMMERSIVE_FULLSCREEN = "immersive_fullscreen"
+        private const val KEY_AUTO_RESET_SOFTAP_DHCP = "auto_reset_softap_on_dhcp_full"
+        private const val KEY_CLUSTER_QUALITY_MODE = "cluster_quality_mode"
+        private const val KEY_CLUSTER_MANUAL_RES = "cluster_manual_res"
+        private const val KEY_CLUSTER_MANUAL_FPS = "cluster_manual_fps"
+        private const val KEY_CLUSTER_AUTO_TRIGGER = "cluster_auto_trigger"
         private const val DE_PREFS_NAME = "lynkco_carlink_boot_de"
 
         /**

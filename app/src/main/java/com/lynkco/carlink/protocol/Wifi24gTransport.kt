@@ -23,6 +23,7 @@ class Wifi24gTransport(
     private val context: Context,
     private val onLog: (String) -> Unit,
     private val onTransportReady: ((connectType: Int, ssid: String, channel: Int) -> Unit)? = null,
+    private val onSoftApCycleFailed: ((reason: String) -> Unit)? = null,
 ) {
     private val random = SecureRandom()
 
@@ -62,7 +63,28 @@ class Wifi24gTransport(
     @Volatile
     private var tetheringStarting: Boolean = false
     @Volatile
+    private var softApRecovering: Boolean = false
+    @Volatile
+    private var lastSoftApFailedRecoveryMs: Long = 0L
+    @Volatile
+    private var lastDeadRfCycleMs: Long = 0L
+    @Volatile
+    private var deadRfCycleCount: Int = 0
+    @Volatile
+    private var lastDhcpResetMs: Long = 0L
+    @Volatile
+    private var dhcpResetCount: Int = 0
+    @Volatile
+    private var softApStartedEpochSec: Double = 0.0
+    @Volatile
+    private var excludedDeadHostapdPid: Int = 0
+    @Volatile
+    private var lastObservedDeadHostapdPid: Int = 0
+    @Volatile
+    private var pendingSoftApCycleReason: String? = null
+    @Volatile
     private var p2pStarting: Boolean = false
+    private var p2pTimeoutRunnable: Runnable? = null
     @Volatile
     private var p2pGen: Int = 0
     @Volatile
@@ -86,6 +108,7 @@ class Wifi24gTransport(
         mode: com.lynkco.carlink.config.WirelessMode,
         preferredChannel: Int,
     ) {
+        validateCachedSystemSoftApReady("ensureTransportReady")
         if (!transportReady) {
             setupTransport(carName, mode, preferredChannel)
         } else {
@@ -94,6 +117,35 @@ class Wifi24gTransport(
             }
             onLog("ensureTransportReady: transport already ready (ssid=$ssid type=$connectType ch=$channel)")
         }
+    }
+
+    /**
+     * Validates that a cached `transportReady = true` for system SoftAP still matches the real
+     * head-unit WifiManager AP state. On Android 9 / 820A, if SoftAP drops to FAILED (14) or
+     * DISABLED (11), invalidating `transportReady` allows automatic recovery instead of serving
+     * dead credentials to phones indefinitely.
+     */
+    @Synchronized
+    private fun validateCachedSystemSoftApReady(caller: String): Boolean {
+        if (!transportReady || connectType != 2 || localOnlyHotspotReservation != null) {
+            return transportReady
+        }
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return transportReady
+        val apState = readWifiApState(wifiManager)
+        val softApIp = getSoftApIpv4()
+        if (!SoftApStatePolicy.isCachedSystemSoftApValid(apState, softApIp)) {
+            onLog("$caller: cached system SoftAP is unhealthy (apState=$apState softApIp=${softApIp ?: "-"}) -> invalidating transportReady")
+            transportReady = false
+            return false
+        }
+        return true
+    }
+
+    private fun readWifiApState(wifiManager: WifiManager): Int = try {
+        (WifiManager::class.java.getMethod("getWifiApState").invoke(wifiManager) as? Int) ?: -1
+    } catch (_: Throwable) {
+        -1
     }
 
     /**
@@ -136,8 +188,10 @@ class Wifi24gTransport(
         }
         // Target is SoftAP (1002)
         if (connectType == 2 && transportReady) {
-            refreshRunningSoftApConfig(preferredChannel)
-            return true
+            if (validateCachedSystemSoftApReady("prepareForClientRequest")) {
+                refreshRunningSoftApConfig(preferredChannel)
+                return true
+            }
         }
         if (connectType == 1 && transportReady && mode == com.lynkco.carlink.config.WirelessMode.SOFTAP_AND_P2P && dhcpFailoverActive) {
             // Stay on P2P when DHCP 13-IP failover is active
@@ -147,10 +201,13 @@ class Wifi24gTransport(
         // clear transportReady BEFORE attachExistingSoftAp(), matching ShareLinkService.createWifiConnection.
         if (connectType == 1) {
             transportReady = false
+            cancelP2pTimeout()
             p2pStarting = false
             p2pGen++
             val apGen = ++softApGen
             tetheringStarting = false
+            softApRecovering = false
+            pendingSoftApCycleReason = null
             clearP2pOperatingChannelIfRestricted()
             removeP2pGroupThenStartSoftAp(
                 carName = carName,
@@ -209,11 +266,16 @@ class Wifi24gTransport(
         onLog("reconfigure(mode=$mode, name=$carName, preferredChannel=$preferredChannel)")
         val wasP2p = (connectType == 1)
         transportReady = false
+        cancelP2pTimeout()
         p2pStarting = false
         tetheringStarting = false
+        softApRecovering = false
         p2pGen++
         val apGen = ++softApGen
         dhcpFailoverActive = false
+        deadRfCycleCount = 0
+        dhcpResetCount = 0
+        pendingSoftApCycleReason = null
         if (mode != com.lynkco.carlink.config.WirelessMode.P2P_ONLY) {
             clearP2pOperatingChannelIfRestricted()
             if (wasP2p) {
@@ -246,6 +308,9 @@ class Wifi24gTransport(
             }
             com.lynkco.carlink.config.WirelessMode.SOFTAP_ONLY -> {
                 dhcpFailoverActive = false
+                cancelP2pTimeout()
+                p2pStarting = false
+                p2pGen++
                 val ok = attachExistingSoftAp(carName, preferredChannel, allowP2pFallback = false)
                 if (!ok) {
                     onLog("WirelessMode=SOFTAP_ONLY -> existing SoftAP unavailable (P2P fallback disabled)")
@@ -254,6 +319,9 @@ class Wifi24gTransport(
             }
             com.lynkco.carlink.config.WirelessMode.SOFTAP_AND_P2P -> {
                 dhcpFailoverActive = false
+                cancelP2pTimeout()
+                p2pStarting = false
+                p2pGen++
                 attachExistingSoftAp(carName, preferredChannel, allowP2pFallback = true)
             }
         }
@@ -269,8 +337,12 @@ class Wifi24gTransport(
         preferredChannel: Int,
         allowP2pFallback: Boolean = true,
     ): Boolean {
-        if (transportReady) {
+        if (transportReady && validateCachedSystemSoftApReady("attachExistingSoftAp")) {
             onLog("attachExistingSoftAp: transport already ready (ssid=$ssid type=$connectType ch=$channel) -> skip")
+            return true
+        }
+        if (softApRecovering || tetheringStarting) {
+            onLog("attachExistingSoftAp: SoftAP transition already active (starting=$tetheringStarting recovering=$softApRecovering) -> waiting")
             return true
         }
         val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -279,7 +351,7 @@ class Wifi24gTransport(
         }
         if (wifiManager != null) {
             try {
-                val apState = (WifiManager::class.java.getMethod("getWifiApState").invoke(wifiManager) as? Int) ?: -1
+                val apState = readWifiApState(wifiManager)
                 val existingCfg = try {
                     @Suppress("DEPRECATION")
                     WifiManager::class.java.getMethod("getWifiApConfiguration")
@@ -313,38 +385,85 @@ class Wifi24gTransport(
                 }
                 onLog("attachExistingSoftAp: apState=$apState existingCfg=${existingCfg != null} modernCfg=$modernOk")
 
-                if (apState == 13 && (existingCfg != null || modernOk)) {
-                    if (modernOk) {
-                        val validPsk = !modernPsk.isNullOrEmpty() && modernPsk.trim().removeSurrounding("\"").length >= 8
-                        if (validPsk) {
-                            clearLocalOnlyHotspotState()
-                            applyModernSoftApConfig(modernSsid!!, modernPsk, modernChannel, modernBand, preferredChannel)
-                            connectType = 2
-                            transportReady = true
-                            val ip = getLocalIpv4() ?: "192.168.5.1"
-                            onLog("Reusing existing SoftAP (modern API): SSID=$ssid band=${bandLabelForChannel(channel)} ch=$channel freq=${channelToFreq(channel)} IP=$ip")
-                            onTransportReady?.invoke(connectType, ssid, channel)
+                when (SoftApStatePolicy.decideAction(apState)) {
+                    SoftApStatePolicy.Action.WAIT_ENABLING -> {
+                        if (tetheringStarting || softApRecovering) {
+                            onLog("attachExistingSoftAp: SoftAP is ENABLING (apState=12) and poll/recovery already active -> waiting without duplicate startTethering")
                             return true
                         }
-                        onLog("Existing SoftAP (modern API) has empty/invalid WPA2 PSK -> recreating with WPA2-PSK")
-                    } else if (existingCfg != null) {
+                        tetheringStarting = true
+                        val apGen = softApGen
                         @Suppress("DEPRECATION")
-                        val legacyPsk = existingCfg.preSharedKey?.trim()?.removeSurrounding("\"").orEmpty()
-                        if (legacyPsk.length >= 8) {
-                            clearLocalOnlyHotspotState()
-                            applyLegacySoftApConfig(existingCfg, preferredChannel)
-                            connectType = 2
-                            transportReady = true
-                            val ip = getLocalIpv4() ?: "192.168.5.1"
-                            onLog("Reusing existing SoftAP (no restart): SSID=$ssid band=${bandLabelForChannel(channel)} ch=$channel freq=${channelToFreq(channel)} IP=$ip")
-                            onTransportReady?.invoke(connectType, ssid, channel)
+                        val fallbackSsid = existingCfg?.SSID?.trim()?.removeSurrounding("\"").orEmpty().ifEmpty { ssid }
+                        @Suppress("DEPRECATION")
+                        val fallbackPsk = existingCfg?.preSharedKey?.trim()?.removeSurrounding("\"").orEmpty().ifEmpty { passphrase }
+                        onLog("attachExistingSoftAp: SoftAP is ENABLING (apState=12) -> polling existing startup instead of calling startTethering")
+                        pollSystemSoftApReady(
+                            wifiManager = wifiManager,
+                            carName = carName,
+                            fallbackSsid = fallbackSsid,
+                            fallbackPsk = fallbackPsk,
+                            preferredChannel = preferredChannel,
+                            allowP2pFallback = allowP2pFallback,
+                            attempt = 0,
+                            apGen = apGen,
+                        )
+                        return true
+                    }
+                    SoftApStatePolicy.Action.WAIT_DISABLING -> {
+                        if (tetheringStarting || softApRecovering) {
+                            onLog("attachExistingSoftAp: SoftAP is DISABLING (apState=10) and transition already active -> skip duplicate")
                             return true
                         }
-                        onLog("Existing SoftAP is OPEN (no WPA2-PSK password, rejected by ICCOA phones) -> recreating SoftAP with WPA2-PSK")
-                        if (recreateSystemSoftAp(carName, preferredChannel, allowP2pFallback)) {
+                        tetheringStarting = true
+                        val apGen = softApGen
+                        onLog("attachExistingSoftAp: SoftAP is DISABLING (apState=10) -> waiting for DISABLED before starting")
+                        pollSoftApStoppedThenStart(wifiManager, carName, preferredChannel, allowP2pFallback, attempt = 0, apGen = apGen)
+                        return true
+                    }
+                    SoftApStatePolicy.Action.RECOVER_FROM_FAILED -> {
+                        onLog("attachExistingSoftAp: SoftAP is FAILED (apState=14) -> triggering self-healing recovery")
+                        if (recoverFromSoftApFailed(carName, preferredChannel, allowP2pFallback)) {
                             return true
                         }
                     }
+                    SoftApStatePolicy.Action.REUSE_RUNNING -> {
+                        if (existingCfg != null || modernOk) {
+                            if (modernOk) {
+                                val validPsk = !modernPsk.isNullOrEmpty() && modernPsk.trim().removeSurrounding("\"").length >= 8
+                                if (validPsk) {
+                                    clearLocalOnlyHotspotState()
+                                    applyModernSoftApConfig(modernSsid!!, modernPsk, modernChannel, modernBand, preferredChannel)
+                                    connectType = 2
+                                    transportReady = true
+                                    val ip = getSoftApIpv4() ?: getLocalIpv4() ?: "192.168.5.1"
+                                    onLog("Reusing existing SoftAP (modern API): SSID=$ssid band=${bandLabelForChannel(channel)} ch=$channel freq=${channelToFreq(channel)} IP=$ip")
+                                    onTransportReady?.invoke(connectType, ssid, channel)
+                                    return true
+                                }
+                                onLog("Existing SoftAP (modern API) has empty/invalid WPA2 PSK -> recreating with WPA2-PSK")
+                            } else if (existingCfg != null) {
+                                @Suppress("DEPRECATION")
+                                val legacyPsk = existingCfg.preSharedKey?.trim()?.removeSurrounding("\"").orEmpty()
+                                if (legacyPsk.length >= 8) {
+                                    clearLocalOnlyHotspotState()
+                                    applyLegacySoftApConfig(existingCfg, preferredChannel)
+                                    connectType = 2
+                                    transportReady = true
+                                    val ip = getSoftApIpv4() ?: getLocalIpv4() ?: "192.168.5.1"
+                                    onLog("Reusing existing SoftAP (no restart): SSID=$ssid band=${bandLabelForChannel(channel)} ch=$channel freq=${channelToFreq(channel)} IP=$ip")
+                                    onTransportReady?.invoke(connectType, ssid, channel)
+                                    schedulePostStartHostapdRfCheck(carName, preferredChannel, allowP2pFallback, softApGen)
+                                    return true
+                                }
+                                onLog("Existing SoftAP is OPEN (no WPA2-PSK password, rejected by ICCOA phones) -> recreating SoftAP with WPA2-PSK")
+                                if (recreateSystemSoftAp(carName, preferredChannel, allowP2pFallback)) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    SoftApStatePolicy.Action.START_FRESH -> Unit
                 }
             } catch (t: Throwable) {
                 onLog("SoftAP read unavailable (${t.javaClass.simpleName}: ${t.message})")
@@ -504,7 +623,7 @@ class Wifi24gTransport(
         } catch (_: Throwable) {
             -1
         }
-        if (apState == 11 || attempt >= 8) {
+        if (apState == SoftApStatePolicy.AP_STATE_DISABLED || apState == SoftApStatePolicy.AP_STATE_FAILED || attempt >= 8) {
             onLog("recreateSystemSoftAp: stop phase done (apState=$apState attempt=$attempt) -> starting WPA2-PSK SoftAP")
             tetheringStarting = false
             startSystemSoftAp(carName, preferredChannel, allowP2pFallback)
@@ -521,16 +640,46 @@ class Wifi24gTransport(
         carName: String,
         preferredChannel: Int,
         allowP2pFallback: Boolean,
+        bypassFailedCheck: Boolean = false,
+        skipConfigWrite: Boolean = false,
     ): Boolean {
         if (android.os.Build.VERSION.SDK_INT >= 30) return false
-        if (tetheringStarting) {
-            onLog("startSystemSoftAp already in progress -> skip duplicate request")
+        if (tetheringStarting || softApRecovering) {
+            onLog("startSystemSoftAp already in progress (starting=$tetheringStarting recovering=$softApRecovering) -> skip duplicate request")
             return true
         }
         val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             ?: return false
         val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
             ?: return false
+        val currentApState = readWifiApState(wifiManager)
+        when (SoftApStatePolicy.decideAction(currentApState)) {
+            SoftApStatePolicy.Action.WAIT_ENABLING -> {
+                tetheringStarting = true
+                val apGen = softApGen
+                onLog("startSystemSoftAp: apState=12 (ENABLING) -> polling instead of sending duplicate startTethering")
+                pollSystemSoftApReady(wifiManager, carName, ssid, passphrase, preferredChannel, allowP2pFallback, attempt = 0, apGen = apGen)
+                return true
+            }
+            SoftApStatePolicy.Action.WAIT_DISABLING -> {
+                tetheringStarting = true
+                val apGen = softApGen
+                onLog("startSystemSoftAp: apState=10 (DISABLING) -> waiting for DISABLED before startTethering")
+                pollSoftApStoppedThenStart(wifiManager, carName, preferredChannel, allowP2pFallback, attempt = 0, apGen = apGen)
+                return true
+            }
+            SoftApStatePolicy.Action.RECOVER_FROM_FAILED -> {
+                if (!bypassFailedCheck) {
+                    onLog("startSystemSoftAp: apState=14 (FAILED) -> triggering self-healing recovery")
+                    if (recoverFromSoftApFailed(carName, preferredChannel, allowP2pFallback)) {
+                        return true
+                    }
+                    return false
+                }
+                onLog("startSystemSoftAp: apState=14 after Wi-Fi STA recovery -> issuing clean startTethering")
+            }
+            else -> Unit
+        }
         return try {
             // Ensure country code is set (matches UCarHu WifiApService.oldStartSoftAp)
             try {
@@ -570,18 +719,40 @@ class Wifi24gTransport(
             val targetBand = if (safeChannel > 14) 1 else 0
             val targetChannel = safeChannel
 
-            val apCfg = WifiConfiguration().apply {
-                SSID = targetSsid
-                preSharedKey = targetPsk
-                allowedKeyManagement.set(4) // WifiConfiguration.KeyMgmt.WPA2_PSK
+            var existingBand = -1
+            var existingChannel = -1
+            var existingWpa2 = false
+            if (existingCfg != null) {
+                try {
+                    existingBand = WifiConfiguration::class.java.getDeclaredField("apBand").getInt(existingCfg)
+                    existingChannel = WifiConfiguration::class.java.getDeclaredField("apChannel").getInt(existingCfg)
+                    existingWpa2 = existingCfg.allowedKeyManagement.get(4)
+                } catch (_: Throwable) {
+                }
             }
-            try {
-                WifiConfiguration::class.java.getDeclaredField("apBand").setInt(apCfg, targetBand)
-                WifiConfiguration::class.java.getDeclaredField("apChannel").setInt(apCfg, targetChannel)
-            } catch (_: Throwable) {
+            val configAlreadyMatches = existingCfg != null &&
+                cfgSsid == targetSsid &&
+                cfgPsk == targetPsk &&
+                existingBand == targetBand &&
+                existingChannel == targetChannel &&
+                existingWpa2
+
+            if (skipConfigWrite || configAlreadyMatches) {
+                onLog("startSystemSoftAp: reusing matching SoftAP config (skip setWifiApConfiguration, SSID=$targetSsid band=${if (targetBand == 1) "5G" else "2.4G"} ch=$targetChannel)")
+            } else {
+                val apCfg = WifiConfiguration().apply {
+                    SSID = targetSsid
+                    preSharedKey = targetPsk
+                    allowedKeyManagement.set(4) // WifiConfiguration.KeyMgmt.WPA2_PSK
+                }
+                try {
+                    WifiConfiguration::class.java.getDeclaredField("apBand").setInt(apCfg, targetBand)
+                    WifiConfiguration::class.java.getDeclaredField("apChannel").setInt(apCfg, targetChannel)
+                } catch (_: Throwable) {
+                }
+                WifiManager::class.java.getMethod("setWifiApConfiguration", WifiConfiguration::class.java)
+                    .invoke(wifiManager, apCfg)
             }
-            WifiManager::class.java.getMethod("setWifiApConfiguration", WifiConfiguration::class.java)
-                .invoke(wifiManager, apCfg)
 
             // Disable Wi-Fi STA before enabling SoftAP when not AP+STA coexist (matches UCarHu)
             if (wifiManager.isWifiEnabled) {
@@ -604,6 +775,7 @@ class Wifi24gTransport(
             )
             tetheringStarting = true
             val apGen = softApGen
+            softApStartedEpochSec = System.currentTimeMillis() / 1000.0
             onLog("Starting system SoftAP via startTethering: SSID=$targetSsid band=${if (targetBand == 1) "5G" else "2.4G"} ch=$targetChannel")
             val receiver = object : android.os.ResultReceiver(mainHandler) {
                 override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
@@ -611,7 +783,9 @@ class Wifi24gTransport(
                 }
             }
             startTethering.invoke(service, 0, receiver, true, context.packageName)
-            pollSystemSoftApReady(wifiManager, targetSsid, targetPsk, targetChannel, allowP2pFallback, attempt = 0, apGen = apGen)
+            mainHandler.postDelayed({
+                pollSystemSoftApReady(wifiManager, carName, targetSsid, targetPsk, targetChannel, allowP2pFallback, attempt = 0, apGen = apGen)
+            }, 400L)
             true
         } catch (t: Throwable) {
             tetheringStarting = false
@@ -623,6 +797,7 @@ class Wifi24gTransport(
 
     private fun pollSystemSoftApReady(
         wifiManager: WifiManager,
+        carName: String,
         fallbackSsid: String,
         fallbackPsk: String,
         preferredChannel: Int,
@@ -631,12 +806,27 @@ class Wifi24gTransport(
         apGen: Int,
     ) {
         if (apGen != softApGen) return
-        val apState = try {
-            (WifiManager::class.java.getMethod("getWifiApState").invoke(wifiManager) as? Int) ?: -1
-        } catch (_: Throwable) {
-            -1
+        val apState = readWifiApState(wifiManager)
+        if (apState == SoftApStatePolicy.AP_STATE_FAILED && attempt >= 1) {
+            tetheringStarting = false
+            onLog("System SoftAP entered FAILED (apState=14, attempt=$attempt) -> aborting poll and starting recovery")
+            if (!recoverFromSoftApFailed(carName, preferredChannel, allowP2pFallback)) {
+                if (!startLocalOnlyHotspot(preferredChannel, allowP2pFallback) && allowP2pFallback && !transportReady) {
+                    startWifiP2pGroup(preferredChannel = preferredChannel)
+                }
+            }
+            return
         }
-        if (apState == 13) {
+        if (apState == SoftApStatePolicy.AP_STATE_ENABLED) {
+            val softApIp = getSoftApIpv4()
+            // Guard against transient apState=13 right before CMD_AP_STOPPED strips 192.168.5.1:
+            // wait one extra tick if no SoftAP IPv4 is bound yet (until attempt 14, then allow emulator/compat).
+            if (softApIp == null && attempt < 14) {
+                mainHandler.postDelayed({
+                    pollSystemSoftApReady(wifiManager, carName, fallbackSsid, fallbackPsk, preferredChannel, allowP2pFallback, attempt + 1, apGen)
+                }, 400L)
+                return
+            }
             tetheringStarting = false
             clearLocalOnlyHotspotState()
             ssid = fallbackSsid
@@ -645,22 +835,372 @@ class Wifi24gTransport(
             refreshRunningSoftApConfig(preferredChannel)
             connectType = 2
             transportReady = true
-            val ip = getLocalIpv4() ?: "192.168.5.1"
+            val ip = softApIp ?: getLocalIpv4() ?: "192.168.5.1"
             onLog("System SoftAP ready (attempt=$attempt): SSID=$ssid ch=$channel freq=${channelToFreq(channel)} IP=$ip")
             onTransportReady?.invoke(connectType, ssid, channel)
+            schedulePostStartHostapdRfCheck(carName, preferredChannel, allowP2pFallback, apGen)
             return
         }
-        if (attempt < 10) {
+        if (attempt < 15) {
             mainHandler.postDelayed({
-                pollSystemSoftApReady(wifiManager, fallbackSsid, fallbackPsk, preferredChannel, allowP2pFallback, attempt + 1, apGen)
+                pollSystemSoftApReady(wifiManager, carName, fallbackSsid, fallbackPsk, preferredChannel, allowP2pFallback, attempt + 1, apGen)
             }, 400L)
         } else {
             tetheringStarting = false
             onLog("System SoftAP start timeout (apState=$apState)")
+            if (apState == SoftApStatePolicy.AP_STATE_ENABLING) {
+                onLog("System SoftAP still ENABLING (apState=12) after timeout -> avoiding duplicate startTethering")
+                return
+            }
             if (!startLocalOnlyHotspot(preferredChannel, allowP2pFallback) && allowP2pFallback && !transportReady) {
                 startWifiP2pGroup(preferredChannel = preferredChannel)
             }
         }
+    }
+
+    /**
+     * Self-healing for Android 9 / 820A `WIFI_AP_STATE_FAILED (14)` lockup:
+     * Calls `stopTethering(0)`, then performs a rate-limited one-shot Wi-Fi STA toggle
+     * (ON -> wait ENABLED -> OFF -> wait DISABLED) to force `WifiStateMachinePrime` to tear
+     * down any orphaned `SoftApManager`, then restarts system SoftAP cleanly.
+     */
+    @Suppress("DEPRECATION")
+    @Synchronized
+    private fun recoverFromSoftApFailed(
+        carName: String,
+        preferredChannel: Int,
+        allowP2pFallback: Boolean,
+    ): Boolean {
+        if (android.os.Build.VERSION.SDK_INT >= 30) return false
+        if (softApRecovering) {
+            onLog("recoverFromSoftApFailed already in progress -> skip duplicate")
+            return true
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!SoftApStatePolicy.canAttemptFailedRecovery(lastSoftApFailedRecoveryMs, now)) {
+            onLog("recoverFromSoftApFailed skipped (cooldown ${SoftApStatePolicy.FAILED_RECOVERY_COOLDOWN_MS}ms active)")
+            return false
+        }
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return false
+        lastSoftApFailedRecoveryMs = now
+        softApRecovering = true
+        tetheringStarting = false
+        transportReady = false
+        val apGen = softApGen
+        onLog("recoverFromSoftApFailed: stopping tethering + cycling Wi-Fi STA (ON -> OFF) to clear apState=14")
+        stopSystemSoftApOnly()
+        mainHandler.postDelayed({
+            if (apGen != softApGen) return@postDelayed
+            try {
+                wifiManager.isWifiEnabled = true
+            } catch (t: Throwable) {
+                onLog("recoverFromSoftApFailed: setWifiEnabled(true) failed (${t.javaClass.simpleName}: ${t.message})")
+            }
+            pollWifiToggleOnForSoftApRecovery(wifiManager, carName, preferredChannel, allowP2pFallback, attempt = 0, apGen = apGen)
+        }, 300L)
+        return true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pollWifiToggleOnForSoftApRecovery(
+        wifiManager: WifiManager,
+        carName: String,
+        preferredChannel: Int,
+        allowP2pFallback: Boolean,
+        attempt: Int,
+        apGen: Int,
+    ) {
+        if (apGen != softApGen) return
+        val wifiState = try { wifiManager.wifiState } catch (_: Throwable) { WifiManager.WIFI_STATE_UNKNOWN }
+        if (wifiState == WifiManager.WIFI_STATE_ENABLED || attempt >= 8) {
+            onLog("recoverFromSoftApFailed: Wi-Fi STA ON phase done (wifiState=$wifiState attempt=$attempt) -> turning Wi-Fi STA OFF")
+            try {
+                wifiManager.isWifiEnabled = false
+            } catch (t: Throwable) {
+                onLog("recoverFromSoftApFailed: setWifiEnabled(false) failed (${t.javaClass.simpleName}: ${t.message})")
+            }
+            mainHandler.postDelayed({
+                pollWifiToggleOffForSoftApRecovery(wifiManager, carName, preferredChannel, allowP2pFallback, attempt = 0, apGen = apGen)
+            }, 350L)
+            return
+        }
+        mainHandler.postDelayed({
+            pollWifiToggleOnForSoftApRecovery(wifiManager, carName, preferredChannel, allowP2pFallback, attempt + 1, apGen)
+        }, 300L)
+    }
+
+    private fun pollWifiToggleOffForSoftApRecovery(
+        wifiManager: WifiManager,
+        carName: String,
+        preferredChannel: Int,
+        allowP2pFallback: Boolean,
+        attempt: Int,
+        apGen: Int,
+    ) {
+        if (apGen != softApGen) return
+        val wifiState = try { wifiManager.wifiState } catch (_: Throwable) { WifiManager.WIFI_STATE_UNKNOWN }
+        val apState = readWifiApState(wifiManager)
+        if (wifiState == WifiManager.WIFI_STATE_DISABLED || attempt >= 8) {
+            softApRecovering = false
+            onLog("recoverFromSoftApFailed: Wi-Fi STA OFF phase done (wifiState=$wifiState apState=$apState attempt=$attempt) -> restarting SoftAP")
+            val started = startSystemSoftAp(carName, preferredChannel, allowP2pFallback, bypassFailedCheck = true)
+            if (!started && allowP2pFallback && !transportReady) {
+                startWifiP2pGroup(preferredChannel = preferredChannel)
+            }
+            return
+        }
+        mainHandler.postDelayed({
+            pollWifiToggleOffForSoftApRecovery(wifiManager, carName, preferredChannel, allowP2pFallback, attempt + 1, apGen)
+        }, 300L)
+    }
+
+    /**
+     * Checks 820A `hostapd` `chnaim stats` from logcat (`READ_LOGS`) to detect zombie RF
+     * (`txop <= 5 && bgnoise == 0` where Android reports `apState=13` yet no phone can associate).
+     * Call from a background thread only.
+     */
+    fun checkHostapdRfHealth(): HostapdRfHealthPolicy.RfHealth {
+        if (android.os.Build.VERSION.SDK_INT >= 30) return HostapdRfHealthPolicy.RfHealth.UNKNOWN
+        var proc: Process? = null
+        return try {
+            proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "epoch", "-t", "25", "-s", "hostapd:W"))
+            try { proc.outputStream?.close() } catch (_: Throwable) {}
+            val text = proc.inputStream.bufferedReader().use { it.readText() }
+            try { proc.errorStream?.close() } catch (_: Throwable) {}
+            try {
+                proc.waitFor(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: Throwable) {
+            }
+            val snapshot = HostapdRfHealthPolicy.evaluateLogcatSnapshot(
+                logcatText = text,
+                minEpochSec = softApStartedEpochSec,
+                excludePid = excludedDeadHostapdPid,
+            )
+            if (snapshot.health == HostapdRfHealthPolicy.RfHealth.DEAD_RF && snapshot.latestPid > 0) {
+                lastObservedDeadHostapdPid = snapshot.latestPid
+            }
+            snapshot.health
+        } catch (_: Throwable) {
+            HostapdRfHealthPolicy.RfHealth.UNKNOWN
+        } finally {
+            try { proc?.destroy() } catch (_: Throwable) {}
+        }
+    }
+
+    fun resetDeadRfRecoveryBudget() {
+        deadRfCycleCount = 0
+    }
+
+    fun resetDhcpResetBudget() {
+        dhcpResetCount = 0
+    }
+
+    fun currentDhcpResetState(): Pair<Int, Long> = dhcpResetCount to lastDhcpResetMs
+
+    @Synchronized
+    fun consumeSoftApCycleCompletedReason(): String? {
+        val reason = pendingSoftApCycleReason
+        pendingSoftApCycleReason = null
+        return reason
+    }
+
+    private fun schedulePostStartHostapdRfCheck(
+        carName: String,
+        preferredChannel: Int,
+        allowP2pFallback: Boolean,
+        apGen: Int,
+    ) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) return
+        mainHandler.postDelayed({
+            if (apGen != softApGen || connectType != 2 || !transportReady || softApRecovering || tetheringStarting) {
+                return@postDelayed
+            }
+            Thread({
+                val health = checkHostapdRfHealth()
+                mainHandler.post {
+                    if (apGen != softApGen || connectType != 2 || !transportReady || softApRecovering || tetheringStarting) {
+                        return@post
+                    }
+                    when (health) {
+                        HostapdRfHealthPolicy.RfHealth.HEALTHY -> {
+                            deadRfCycleCount = 0
+                        }
+                        HostapdRfHealthPolicy.RfHealth.DEAD_RF -> {
+                            cycleSystemSoftApForDeadRf(
+                                carName = carName,
+                                preferredChannel = preferredChannel,
+                                allowP2pFallback = allowP2pFallback,
+                                reason = "post-start 3.5s chnaim txop=0/bgnoise=0",
+                            )
+                        }
+                        HostapdRfHealthPolicy.RfHealth.UNKNOWN -> Unit
+                    }
+                }
+            }, "HostapdRfCheck").start()
+        }, HostapdRfHealthPolicy.POST_START_CHECK_DELAY_MS)
+    }
+
+    /**
+     * Automatically cycles system SoftAP (stopTethering -> wait DISABLED -> 1.2s settle -> startTethering)
+     * when 820A `hostapd` enters zombie RF (`txop <= 5 && bgnoise == 0`), matching the manual
+     * Settings OFF->ON toggle that restores `txop=100 bgnoise=-80`.
+     */
+    @Synchronized
+    fun cycleSystemSoftApForDeadRf(
+        carName: String,
+        preferredChannel: Int,
+        allowP2pFallback: Boolean,
+        reason: String,
+    ): Boolean {
+        if (android.os.Build.VERSION.SDK_INT >= 30) return false
+        if (softApRecovering || tetheringStarting) {
+            onLog("cycleSystemSoftApForDeadRf skipped (recovering=$softApRecovering starting=$tetheringStarting)")
+            return false
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!HostapdRfHealthPolicy.canAttemptDeadRfCycle(lastDeadRfCycleMs, now, deadRfCycleCount)) {
+            onLog("cycleSystemSoftApForDeadRf skipped (cooldown/budget: count=$deadRfCycleCount)")
+            return false
+        }
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return false
+        lastDeadRfCycleMs = now
+        deadRfCycleCount += 1
+        excludedDeadHostapdPid = lastObservedDeadHostapdPid
+        pendingSoftApCycleReason = CYCLE_REASON_DEAD_RF
+        clearLocalOnlyHotspotState()
+        softApRecovering = true
+        transportReady = false
+        val apGen = ++softApGen
+        onLog("CRITICAL: 820A hostapd RF zombie detected ($reason, deadPid=$excludedDeadHostapdPid, attempt #$deadRfCycleCount/${HostapdRfHealthPolicy.MAX_AUTO_CYCLES}) -> auto-cycling SoftAP OFF -> ON")
+        stopSystemSoftApOnly()
+        mainHandler.postDelayed({
+            pollSoftApStoppedForSoftApCycle(wifiManager, carName, preferredChannel, allowP2pFallback, attempt = 0, apGen = apGen)
+        }, 400L)
+        return true
+    }
+
+    /**
+     * Cycles system SoftAP (`stopTethering(0)` -> wait DISABLED -> 1.2s settle -> `startTethering(0)`)
+     * to send `SIGTERM` to `dnsmasq`, immediately freeing all 13 in-memory DHCP leases
+     * (`192.168.5.2..14`) without root or P2P downgrade.
+     */
+    @SuppressLint("MissingPermission")
+    @Synchronized
+    fun resetSystemSoftApForDhcp(
+        carName: String,
+        preferredChannel: Int,
+        allowP2pFallback: Boolean,
+        reason: String,
+        manual: Boolean = false,
+    ): Boolean {
+        if (android.os.Build.VERSION.SDK_INT >= 30) return false
+        if (softApRecovering || tetheringStarting) {
+            onLog("resetSystemSoftApForDhcp skipped (recovering=$softApRecovering starting=$tetheringStarting)")
+            return false
+        }
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return false
+        val wasP2p = (connectType == 1)
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (manual) {
+            dhcpResetCount = 0
+            deadRfCycleCount = 0
+            dhcpFailoverActive = false
+            cancelP2pTimeout()
+            p2pStarting = false
+            p2pGen++
+        } else {
+            lastDhcpResetMs = now
+            dhcpResetCount += 1
+        }
+        clearLocalOnlyHotspotState()
+        pendingSoftApCycleReason = if (manual) CYCLE_REASON_MANUAL_DHCP else CYCLE_REASON_AUTO_DHCP
+        softApRecovering = true
+        transportReady = false
+        val apGen = ++softApGen
+        onLog(
+            "DHCP Free: cycling SoftAP OFF -> ON to restart dnsmasq and release 192.168.5.2-14 leases " +
+                "(manual=$manual, wasP2p=$wasP2p, count=$dhcpResetCount, reason=$reason)",
+        )
+        val beginStopAndPoll = {
+            if (apGen == softApGen) {
+                stopSystemSoftApOnly()
+                mainHandler.postDelayed({
+                    pollSoftApStoppedForSoftApCycle(wifiManager, carName, preferredChannel, allowP2pFallback, attempt = 0, apGen = apGen)
+                }, 400L)
+            }
+        }
+        if (wasP2p) {
+            clearP2pOperatingChannelIfRestricted()
+            val mgr = p2pManager
+            val ch = p2pChannel
+            if (mgr != null && ch != null) {
+                onLog("DHCP Free: tearing down active P2P group before cycling SoftAP")
+                try {
+                    mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            onLog("DHCP Free: P2P removeGroup ok -> cycling SoftAP")
+                            mainHandler.postDelayed({ beginStopAndPoll() }, 250L)
+                        }
+
+                        override fun onFailure(r: Int) {
+                            onLog("DHCP Free: P2P removeGroup reason=$r -> cycling SoftAP anyway")
+                            mainHandler.postDelayed({ beginStopAndPoll() }, 250L)
+                        }
+                    })
+                } catch (_: Throwable) {
+                    beginStopAndPoll()
+                }
+                return true
+            }
+        }
+        beginStopAndPoll()
+        return true
+    }
+
+    private fun pollSoftApStoppedForSoftApCycle(
+        wifiManager: WifiManager,
+        carName: String,
+        preferredChannel: Int,
+        allowP2pFallback: Boolean,
+        attempt: Int,
+        apGen: Int,
+    ) {
+        if (apGen != softApGen) return
+        val apState = readWifiApState(wifiManager)
+        if (apState == SoftApStatePolicy.AP_STATE_DISABLED ||
+            apState == SoftApStatePolicy.AP_STATE_FAILED ||
+            attempt >= 12
+        ) {
+            onLog("SoftAP cycle stop done (apState=$apState attempt=$attempt) -> waiting 1200ms before clean restart")
+            mainHandler.postDelayed({
+                if (apGen != softApGen) return@postDelayed
+                softApRecovering = false
+                val started = startSystemSoftAp(
+                    carName = carName,
+                    preferredChannel = preferredChannel,
+                    allowP2pFallback = allowP2pFallback,
+                    skipConfigWrite = true,
+                )
+                if (!started) {
+                    val failedReason = pendingSoftApCycleReason ?: "softap-cycle"
+                    if (allowP2pFallback && !transportReady) {
+                        onLog("SoftAP cycle restart unavailable -> falling back to Wi-Fi Direct P2P (reason=$failedReason)")
+                        startWifiP2pGroup(preferredChannel = preferredChannel)
+                    } else {
+                        pendingSoftApCycleReason = null
+                        onLog("SoftAP cycle restart failed (allowP2pFallback=$allowP2pFallback) -> notifying failure")
+                        onSoftApCycleFailed?.invoke(failedReason)
+                    }
+                }
+            }, 1_200L)
+            return
+        }
+        mainHandler.postDelayed({
+            pollSoftApStoppedForSoftApCycle(wifiManager, carName, preferredChannel, allowP2pFallback, attempt + 1, apGen)
+        }, 300L)
     }
 
     @SuppressLint("MissingPermission")
@@ -763,11 +1303,16 @@ class Wifi24gTransport(
     fun release() {
         clearLocalOnlyHotspotState()
         clearP2pOperatingChannelIfRestricted()
+        cancelP2pTimeout()
         p2pStarting = false
         tetheringStarting = false
+        softApRecovering = false
         p2pGen++
         softApGen++
         dhcpFailoverActive = false
+        deadRfCycleCount = 0
+        dhcpResetCount = 0
+        pendingSoftApCycleReason = null
         transportReady = false
     }
 
@@ -788,6 +1333,8 @@ class Wifi24gTransport(
         }
         softApGen++
         tetheringStarting = false
+        softApRecovering = false
+        pendingSoftApCycleReason = null
         dhcpFailoverActive = dueToDhcpExhaustion
         transportReady = false
         startWifiP2pGroup(preferredChannel = preferredChannel, retryCount = 0)
@@ -922,9 +1469,15 @@ class Wifi24gTransport(
         }, 300L)
     }
 
+    private fun cancelP2pTimeout() {
+        p2pTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        p2pTimeoutRunnable = null
+    }
+
     @SuppressLint("MissingPermission")
     private fun createP2pGroupInternal(preferredChannel: Int, retryCount: Int, gen: Int) {
         if (gen != p2pGen) return
+        cancelP2pTimeout()
         try {
             val mgr = p2pManager ?: (context.applicationContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager)
             if (mgr == null) {
@@ -934,6 +1487,29 @@ class Wifi24gTransport(
             }
             p2pManager = mgr
             val ch = p2pChannel ?: mgr.initialize(context.applicationContext, Looper.getMainLooper(), null).also { p2pChannel = it }
+            // Cancellable guard against silent Android 9 setWifiP2pChannels/createGroup hangs
+            // where neither onSuccess nor onFailure fires.
+            val timeoutTask = Runnable {
+                p2pTimeoutRunnable = null
+                if (gen == p2pGen && p2pStarting) {
+                    if (retryCount == 0) {
+                        onLog("Wi-Fi P2P setWifiP2pChannels/createGroup timed out (12s, retry=0) -> clearing channel restriction & retrying unrestricted")
+                        clearP2pOperatingChannelIfRestricted {
+                            if (gen == p2pGen && p2pStarting) {
+                                createP2pGroupInternal(preferredChannel, retryCount = 1, gen = gen)
+                            }
+                        }
+                    } else {
+                        p2pGen++
+                        p2pStarting = false
+                        dhcpFailoverActive = false
+                        clearP2pOperatingChannelIfRestricted()
+                        onLog("Wi-Fi P2P createGroup() timed out (12s, retry=$retryCount) -> aborting P2P and releasing failover lock")
+                    }
+                }
+            }
+            p2pTimeoutRunnable = timeoutTask
+            mainHandler.postDelayed(timeoutTask, 12_000L)
             onLog("Wi-Fi P2P requestGroupInfo (preferredCh=$preferredChannel retry=$retryCount)")
             mgr.requestGroupInfo(ch) { existing ->
                 if (gen != p2pGen) return@requestGroupInfo
@@ -1139,6 +1715,7 @@ class Wifi24gTransport(
                     pollGroupInfo(mgr, ch, attempt + 1, gen, requestedChannel, unrestrictedFallback)
                 }, 500L)
             } else {
+                cancelP2pTimeout()
                 p2pStarting = false
                 onLog("Wi-Fi P2P group info timeout after ${attempt + 1} attempts")
             }
@@ -1228,6 +1805,7 @@ class Wifi24gTransport(
     }
 
     private fun finishP2pGroupReady(ifaceName: String?, resolvedMac: String?) {
+        cancelP2pTimeout()
         connectType = 1 // 1 = Wi-Fi P2P
         transportReady = true
         p2pStarting = false
@@ -1341,6 +1919,11 @@ class Wifi24gTransport(
             preferredChannel = if (clientInfo.channel > 0) clientInfo.channel else VendorCompatPolicy.DEFAULT_SAFE_5G_CHANNEL,
             phoneBand = clientInfo.band,
         )
+        if (clientInfo.vendor == PhoneVendor.OPPO) {
+            VendorCompatPolicy.validateOppoCarPlusApInfo(ssid, reportedFreq)?.let { issue ->
+                onLog("WARN: ServerConnectionInfo may be rejected by OPPO Car+ 17.34+ ($issue)")
+            }
+        }
         return JSONObject().apply {
             put("name", carName)
             put("ssid", ssid)
@@ -1474,6 +2057,37 @@ class Wifi24gTransport(
         null
     }
 
+    /**
+     * Returns the IPv4 address bound to an eligible SoftAP Wi-Fi interface (e.g. `wlan0`, `ap0`,
+     * `swlan0`), excluding car-internal bridges (`br0` = `198.18.50.1`), cellular, ethernet, and
+     * P2P interfaces. Returns null when SoftAP has no active IPv4 address.
+     */
+    fun getSoftApIpv4(): String? {
+        return try {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            val candidates = ArrayList<ApInterfaceCandidate>()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                val name = iface.name.orEmpty()
+                val isUp = try { iface.isUp } catch (_: Throwable) { false }
+                val isLoopback = try { iface.isLoopback } catch (_: Throwable) { false }
+                val siteIpv4 = try {
+                    iface.inetAddresses.toList()
+                        .filterIsInstance<Inet4Address>()
+                        .firstOrNull { it.isSiteLocalAddress }
+                        ?.hostAddress
+                } catch (_: Throwable) {
+                    null
+                }
+                candidates += ApInterfaceCandidate(name, isLoopback, isUp, siteIpv4)
+            }
+            val picked = SoftApNetworkPolicy.pickApInterface(candidates, stationIpv4 = readStationIpv4())
+            picked?.siteLocalIpv4?.takeIf { SoftApStatePolicy.isPlausibleSoftApIpv4(it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun getLocalIpv4(): String? {
         return try {
             val candidates = ArrayList<String>()
@@ -1527,6 +2141,9 @@ class Wifi24gTransport(
     companion object {
         const val WIRE_TYPE_P2P = 1001
         const val WIRE_TYPE_SOFTAP = 1002
+        const val CYCLE_REASON_DEAD_RF = "dead-rf"
+        const val CYCLE_REASON_AUTO_DHCP = "dhcp-auto-reset"
+        const val CYCLE_REASON_MANUAL_DHCP = "dhcp-manual-reset"
         const val DEFAULT_SOFTAP_PSK = "Lynk820A"
 
         fun resolveWireConnectType(connectType: Int): Int =

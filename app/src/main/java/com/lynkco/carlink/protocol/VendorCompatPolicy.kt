@@ -199,6 +199,24 @@ object VendorCompatPolicy {
         else DEFAULT_AUDIO_FOCUS_LOSS_IGNORE_MS
 
     /**
+     * Secondary RTSP / CastChannelId port per phone ecosystem:
+     * - OPPO Car+ (`com.oplus.ocar` `ChannelType.SECRTSP` / `CastChannelId.SECONDARY`): `7237`
+     * - vivo Jovi InCar (`vivo_car_screen`): `7246`
+     */
+    fun defaultSecondaryRtspPort(vendor: PhoneVendor): Int =
+        if (vendor == PhoneVendor.OPPO) IccoaProto.Ports.RTSP_SECONDARY_OPPO
+        else IccoaProto.Ports.RTSP_SECONDARY_CLUSTER
+
+    /**
+     * Only vivo Jovi InCar swaps its CarLauncher (`com.vivo.carlauncher`, id=12) onto the
+     * secondary channel (`7246`) while leaving `7236` as a raw phone mirror.
+     * OPPO Car+ renders its native Car+ desktop directly on `7236` and reserves `7237` for
+     * secondary/cluster display, so Scheme 2 must NEVER detach `7236` on OPPO phones.
+     */
+    fun usesVivoSecondaryLauncherSwap(vendor: PhoneVendor): Boolean =
+        vendor == PhoneVendor.VIVO
+
+    /**
      * Mirrors `ShareLinkService.createWifiConnection(expectConnectType)`:
      * decides whether to serve the phone over P2P (1001) or SoftAP (1002).
      */
@@ -270,12 +288,32 @@ object VendorCompatPolicy {
     ): Int {
         val exact = channelToFreqMhz(reportedChannel)
         if (exact > 0) return exact
-        if (vendor != PhoneVendor.XIAOMI) return 0
+        // Xiaomi CarWith rejects freq=0; OPPO Car+ WifiP2pService maps freq<=0 to groupOwnerBand=2 (5GHz),
+        // which breaks 2.4GHz connections if the actual channel is unknown.
+        if (vendor != PhoneVendor.XIAOMI && vendor != PhoneVendor.OPPO) return 0
         val fallbackCh = selectSafeOperatingChannel(
             preferredChannel = preferredChannel,
             phoneStaChannel = 0,
             phoneBand = phoneBand,
         )
         return channelToFreqMhz(fallbackCh)
+    }
+
+    /**
+     * Validates SoftAP / P2P parameters against OPPO/OnePlus Car+ v17.34+ `ShareLinkService.isValidApInfo`:
+     * requires UTF-8 SSID length in `9..32` bytes and 5GHz frequency in `5150..5925` MHz,
+     * otherwise Car+ immediately aborts with error 7 (`AP_INVALID`).
+     * Returns `null` when valid, or a concise diagnostic reason when incompatible.
+     */
+    fun validateOppoCarPlusApInfo(ssid: String, freqMhz: Int): String? {
+        val ssidBytes = ssid.toByteArray(Charsets.UTF_8).size
+        val reasons = mutableListOf<String>()
+        if (ssidBytes !in 9..32) {
+            reasons.add("ssidBytes=$ssidBytes (OPPO Car+ 17.34+ requires 9..32)")
+        }
+        if (freqMhz !in 5150..5925) {
+            reasons.add("freq=${freqMhz}MHz (OPPO Car+ 17.34+ requires 5150..5925MHz 5GHz)")
+        }
+        return if (reasons.isEmpty()) null else reasons.joinToString(", ")
     }
 }

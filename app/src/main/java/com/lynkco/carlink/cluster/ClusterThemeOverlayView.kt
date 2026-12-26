@@ -1235,9 +1235,9 @@ class ClusterThemeOverlayView(context: Context) : View(context) {
         strokePaint.color = Color.rgb(239, 68, 68); strokePaint.strokeWidth = 3f
         canvas.drawRoundRect(tempRect, 10f, 10f, strokePaint)
         textPaint.color = Color.rgb(248, 113, 113); textPaint.textSize = 14f
-        canvas.drawText("SPEED", 1208f, 272f, textPaint)
-        textPaint.color = Color.WHITE; textPaint.textSize = 38f
-        canvas.drawText("${displayedSpeedKmh.toInt()}", 1208f, 318f, textPaint)
+        canvas.drawText("SPEED", 1208f, 270f, textPaint)
+        textPaint.color = Color.WHITE; textPaint.textSize = 46f
+        canvas.drawText("${displayedSpeedKmh.toInt()}", 1208f, 322f, textPaint)
 
         tempRect.set(1148f, 354f, 1268f, 438f)
         fillPaint.color = Color.argb(228, 14, 24, 30)
@@ -1673,14 +1673,14 @@ class ClusterThemeOverlayView(context: Context) : View(context) {
                 strokePaint,
             )
             if (isLabel) {
-                val lx = cx + (cos(rad) * (radius - 36f)).toFloat()
-                val ly = cy + (sin(rad) * (radius - 36f)).toFloat()
+                val lx = cx + (cos(rad) * (radius - 38f)).toFloat()
+                val ly = cy + (sin(rad) * (radius - 38f)).toFloat()
                 val hitsZoneD = lx in 285f..380f && ly in 172f..312f
                 val hitsZoneE = lx in 232f..432f && ly in 316f..436f
                 if (!hitsZoneD && !hitsZoneE) {
-                    subTextPaint.color = if (spd >= 180) redlineCol else Color.argb(220, 224, 234, 246)
-                    subTextPaint.textSize = 15f
-                    canvas.drawText(spd.toString(), lx, ly + 5f, subTextPaint)
+                    textPaint.color = if (spd >= 180) redlineCol else Color.argb(235, 232, 240, 250)
+                    textPaint.textSize = 22f
+                    canvas.drawText(spd.toString(), lx, ly + 8f, textPaint)
                 }
             }
         }

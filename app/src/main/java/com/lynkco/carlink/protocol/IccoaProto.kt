@@ -110,6 +110,7 @@ object IccoaProto {
     object Ports {
         const val UIBC = 4321
         const val RTSP_PRIMARY = 7236
+        const val RTSP_SECONDARY_OPPO = 7237
         const val RTSP_SECONDARY_CLUSTER = 7246
         const val RTP_PRIMARY = 15550
         const val RTP_SECONDARY_CLUSTER = 15560
@@ -334,6 +335,8 @@ object IccoaProto {
         var where = ""
         var t1 = ""
         var t2 = ""
+        var appId = 0
+        var iconId = 0
         for (f in ProtoWire.readFields(bytes)) {
             when (f.number) {
                 1 -> navigating = f.varint != 0L
@@ -344,9 +347,23 @@ object IccoaProto {
                 6 -> where = f.bytes.toString(Charsets.UTF_8)
                 7 -> t1 = f.bytes.toString(Charsets.UTF_8)
                 8 -> t2 = f.bytes.toString(Charsets.UTF_8)
+                9 -> appId = f.varint.toInt()
+                10 -> iconId = f.varint.toInt()
             }
         }
-        return NaviSnapshot(navigating, icon, dist, unit, op, where, t1, t2, System.currentTimeMillis())
+        return NaviSnapshot(
+            navigating = navigating,
+            directionIcon = icon,
+            distance = dist,
+            distanceUnit = unit,
+            operation = op,
+            where = where,
+            title1 = t1,
+            title2 = t2,
+            updatedAtMs = System.currentTimeMillis(),
+            appId = appId,
+            directionIconId = iconId,
+        )
     }
 
     data class PhoneAppInfo(

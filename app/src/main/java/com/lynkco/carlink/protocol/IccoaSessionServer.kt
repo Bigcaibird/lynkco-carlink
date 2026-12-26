@@ -585,7 +585,10 @@ class IccoaSessionServer(
                         connectCertAsClient(peerIp)
                         audioPlayer.connect(peerIp) { sessionKey }
                         onAuthenticated(peerIp)
-                        break
+                        // OPPO Car+ (protoVer >= 2305) sends GetAttributesRequest (AUTH method=4)
+                        // on this same AUTH socket immediately after AUTH_CONFIRM before closing it.
+                        // Keep reading briefly until the phone sends GetAttributesRequest or closes.
+                        socket.soTimeout = 2_500
                     }
                     else -> {
                         onLog("AUTH unhandled method=${frame.methodIndex} len=${frame.payload.size}")
@@ -1085,10 +1088,13 @@ class IccoaSessionServer(
         internal fun resolveEffectiveDesktopMode(
             sessionCompat1x: Boolean,
             preferred: com.lynkco.carlink.config.VivoDesktopMode,
-        ): com.lynkco.carlink.config.VivoDesktopMode = if (sessionCompat1x) {
-            com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD
-        } else {
-            preferred
+            useVivoSecondaryLauncherSwap: Boolean = false,
+        ): com.lynkco.carlink.config.VivoDesktopMode = when {
+            sessionCompat1x -> com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD
+            useVivoSecondaryLauncherSwap &&
+                preferred == com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_CLUSTER_MAP ->
+                com.lynkco.carlink.config.VivoDesktopMode.CAR_LAUNCHER_NAVI_CARD
+            else -> preferred
         }
 
         /** Center single-screen fusion app drawer is unlocked whenever the phone advertises `APP_FULLSCREEN_CAST (0x4)`. */

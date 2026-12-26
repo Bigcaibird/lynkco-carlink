@@ -211,7 +211,8 @@ object BleBootstrapCrypto {
                 append("\"Na\":\"").append(encodeBase64(session.na)).append("\",")
                 append("\"Nb\":\"").append(encodeBase64(nb)).append("\",")
                 append("\"iv\":\"").append(encodeBase64(iv)).append("\",")
-                append("\"ct\":\"").append(encodeBase64(ct)).append("\"")
+                append("\"ct\":\"").append(encodeBase64(ct)).append("\",")
+                append("\"expectDisconnect\":false")
                 append('}')
             }
         } finally {
@@ -220,12 +221,14 @@ object BleBootstrapCrypto {
     }
 
     /**
-     * Builds the CarWith 4.0.25 BLE error envelope (`w.java:450-458`):
-     * returning `"need pin"` or `"pin mismatch"` makes CarWith immediately exit the stalled
+     * Builds the CarWith 4.0.25 / OPPO Car+ 17.34+ BLE error envelope:
+     * returning `"need pin"` or `"pin mismatch"` makes the phone immediately exit the stalled
      * BLE wait and re-prompt the user for PIN instead of hanging until the 10s timeout.
+     * Includes `"expectDisconnect":false` because OPPO Car+ 17.34.1 `ConnectInfoUtil.java:199`
+     * unboxes `Boolean expectDisconnect` without a null check even on error envelopes.
      */
     fun buildErrorEnvelope(code: Int, message: String): String =
-        "{\"ver\":1,\"msg\":\"$MSG_ERROR\",\"code\":$code,\"message\":\"${escapeJson(message)}\"}"
+        "{\"ver\":1,\"msg\":\"$MSG_ERROR\",\"code\":$code,\"message\":\"${escapeJson(message)}\",\"expectDisconnect\":false}"
 
     /**
      * Derives the 32-byte persistent BLE link key from the verified ECDH shared secret.
@@ -284,7 +287,8 @@ object BleBootstrapCrypto {
                 append("\"phoneId\":\"").append(escapeJson(phoneId)).append("\",")
                 append("\"Na\":\"").append(encodeBase64(na)).append("\",")
                 append("\"iv\":\"").append(encodeBase64(iv)).append("\",")
-                append("\"ct\":\"").append(encodeBase64(ct)).append("\"")
+                append("\"ct\":\"").append(encodeBase64(ct)).append("\",")
+                append("\"expectDisconnect\":false")
                 append('}')
             }
         } finally {

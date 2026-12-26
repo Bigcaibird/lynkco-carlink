@@ -11,9 +11,44 @@ import com.lynkco.carlink.carlink.MusicSnapshot
 import com.lynkco.carlink.carlink.NaviSnapshot
 import com.lynkco.carlink.carlink.VideoTarget
 import com.lynkco.carlink.config.CarLinkPrefs
+import com.lynkco.carlink.config.ClusterAutoTrigger
 import com.lynkco.carlink.config.ClusterMapMode
 import com.lynkco.carlink.config.ClusterTheme
 import java.lang.ref.WeakReference
+
+/**
+ * Pure-Kotlin decision policy for cruise-mode instrument cluster map auto-triggering.
+ * Because ICCOA `NotifyNavigationInfo` has no cruise field and 820A cannot read gear state,
+ * cruise projection uses either connection-ready (`ON_CONNECT`) or real CAN speed (`ON_DRIVING`).
+ */
+object ClusterCruisePolicy {
+    const val DRIVING_SPEED_THRESHOLD_KMH = 1.0f
+
+    fun shouldAutoOpenForCruise(
+        trigger: ClusterAutoTrigger,
+        clusterEnabled: Boolean,
+        autoRoute: Boolean,
+        isDualStream: Boolean,
+        isVideoMapMode: Boolean,
+        sessionConnected: Boolean,
+        speedKmh: Float,
+        suppressedByUser: Boolean = false,
+    ): Boolean {
+        if (suppressedByUser || !clusterEnabled || !autoRoute || !isDualStream || !isVideoMapMode || !sessionConnected) {
+            return false
+        }
+        return when (trigger) {
+            ClusterAutoTrigger.NAVI_ONLY -> false
+            ClusterAutoTrigger.ON_CONNECT -> true
+            ClusterAutoTrigger.ON_DRIVING -> speedKmh >= DRIVING_SPEED_THRESHOLD_KMH
+        }
+    }
+
+    fun shouldAutoCloseOnNaviEnd(
+        trigger: ClusterAutoTrigger,
+        isVideoMapMode: Boolean,
+    ): Boolean = !(isVideoMapMode && trigger != ClusterAutoTrigger.NAVI_ONLY)
+}
 
 /**
  * Coordinates Lynk&Co 820A instrument cluster map projection:
@@ -33,7 +68,12 @@ class ClusterMapController(
     }
     private val telemetryBridge = VehicleClusterDataBridge(context) { data ->
         lastTelemetry = data
-        mainHandler.post { presentation?.renderTelemetry(data) }
+        mainHandler.post {
+            presentation?.renderTelemetry(data)
+            if (data.speedKmh >= ClusterCruisePolicy.DRIVING_SPEED_THRESHOLD_KMH) {
+                evaluateCruiseAutoOpen("行车巡航（车速 ${data.speedKmh.toInt()} km/h）")
+            }
+        }
     }
     private var lastTelemetry: ClusterTelemetryData = ClusterTelemetryData()
 
@@ -44,6 +84,8 @@ class ClusterMapController(
     private var clusterH = 0
     private var presentationRequested = false
     private var autoOpenedByNavi = false
+    private var autoOpenedByCruise = false
+    private var cruiseDismissedByUser = false
     private var hostActivityRef: WeakReference<Activity>? = null
     private var presentationHostHash: Int = 0
     private var migrationGraceUntilMs: Long = 0L
@@ -72,12 +114,51 @@ class ClusterMapController(
 
     fun startMonitoring() {
         displayFinder.start()
+        telemetryBridge.start()
         updateManagerClusterStatus()
     }
 
     fun stopMonitoring() {
         hideClusterPresentation()
+        telemetryBridge.stop()
         displayFinder.stop()
+    }
+
+    fun onClusterAutoTriggerChanged(trigger: ClusterAutoTrigger) {
+        prefs.clusterAutoTrigger = trigger
+        cruiseDismissedByUser = false
+        carLinkManager.appendLog("仪表自动投屏时机 -> ${trigger.label}")
+        mainHandler.post {
+            if (trigger == ClusterAutoTrigger.NAVI_ONLY &&
+                presentationRequested &&
+                autoOpenedByCruise &&
+                !carLinkManager.state.navi.navigating
+            ) {
+                carLinkManager.appendLog("已切回仅导航时 -> 自动收起巡航仪表投屏")
+                disableClusterProjection(userInitiated = false)
+            } else {
+                evaluateCruiseAutoOpen("切换为${trigger.label}")
+            }
+        }
+    }
+
+    fun evaluateCruiseAutoOpen(reasonPrefix: String = "巡航自动投屏"): Boolean {
+        if (presentationRequested) return false
+        if (carLinkManager.isMapActiveOnCenter()) return false
+        val shouldOpen = ClusterCruisePolicy.shouldAutoOpenForCruise(
+            trigger = prefs.clusterAutoTrigger,
+            clusterEnabled = prefs.clusterEnabled,
+            autoRoute = prefs.autoRouteMapToCluster,
+            isDualStream = carLinkManager.isDualStreamSession(),
+            isVideoMapMode = prefs.clusterMapMode == ClusterMapMode.VIDEO_MAP,
+            sessionConnected = carLinkManager.isSessionActive(),
+            speedKmh = lastTelemetry.speedKmh,
+            suppressedByUser = cruiseDismissedByUser,
+        )
+        if (!shouldOpen) return false
+        autoOpenedByCruise = true
+        enableClusterProjection(reason = "$reasonPrefix -> 自动开启仪表地图", fromCruise = true)
+        return true
     }
 
     fun setMode(mode: ClusterMapMode) {
@@ -150,6 +231,7 @@ class ClusterMapController(
             if (prefs.clusterEnabled && prefs.autoRouteMapToCluster) {
                 if (navi.navigating) {
                     cancelPendingNaviEndClose()
+                    autoOpenedByCruise = false
                     val mapOnCenter = carLinkManager.isMapActiveOnCenter()
                     if (!presentationRequested) {
                         autoOpenedByNavi = true
@@ -162,6 +244,14 @@ class ClusterMapController(
                         carLinkManager.switchVideoTarget(VideoTarget.CLUSTER)
                     }
                 } else if (presentationRequested && pendingNaviEndClose == null) {
+                    if (!ClusterCruisePolicy.shouldAutoCloseOnNaviEnd(
+                            trigger = prefs.clusterAutoTrigger,
+                            isVideoMapMode = prefs.clusterMapMode == ClusterMapMode.VIDEO_MAP,
+                        )
+                    ) {
+                        carLinkManager.appendLog("Navigation nav=false received -> 当前为${prefs.clusterAutoTrigger.label}，保持仪表高德巡航")
+                        return@post
+                    }
                     // Debounce nav=false so transient pauses while AMap reparents between ch=7236 and ch=7246
                     // do not tear down cluster projection or kill active navigation.
                     val now = System.currentTimeMillis()
@@ -200,7 +290,8 @@ class ClusterMapController(
 
     fun onSessionDisconnected() {
         mainHandler.post {
-            disableClusterProjection()
+            cruiseDismissedByUser = false
+            disableClusterProjection(userInitiated = false)
         }
     }
 
@@ -213,9 +304,16 @@ class ClusterMapController(
     /**
      * Manual toggle or AVD self-test trigger: requests DIM cluster projection and shows Presentation.
      */
-    fun enableClusterProjection(reason: String = "手动开启仪表投地图") {
+    fun enableClusterProjection(
+        reason: String = "手动开启仪表投地图",
+        fromCruise: Boolean = false,
+    ) {
         mainHandler.post {
             cancelPendingNaviEndClose()
+            if (!fromCruise) {
+                cruiseDismissedByUser = false
+                autoOpenedByCruise = false
+            }
             presentationRequested = true
             // In Scheme 3, if AMap is currently active on the center screen, show TBT NAVI_CARD
             // on the cluster instead of an empty VIDEO_MAP placeholder.
@@ -248,30 +346,37 @@ class ClusterMapController(
         }
     }
 
-    fun disableClusterProjection() {
+    fun disableClusterProjection(userInitiated: Boolean = false) {
         mainHandler.post {
             cancelPendingNaviEndClose()
             presentationRequested = false
             autoOpenedByNavi = false
+            autoOpenedByCruise = false
+            if (userInitiated) {
+                cruiseDismissedByUser = true
+            }
             carLinkManager.switchVideoTarget(VideoTarget.CENTER)
             hideClusterPresentation()
             val bridgeResult = dimBridge.setClusterProjectionMode(
                 enable = false,
                 sendAmapCompatBroadcast = prefs.sendAmapFirstFrameCompat,
             )
-            carLinkManager.appendLog("Cluster OFF: $bridgeResult")
+            carLinkManager.appendLog("Cluster OFF${if (userInitiated) " (用户手动关闭)" else ""}: $bridgeResult")
             updateManagerClusterStatus()
         }
     }
 
     fun resetDimLock() {
         mainHandler.post {
+            cancelPendingNaviEndClose()
             presentationRequested = false
             autoOpenedByNavi = false
+            autoOpenedByCruise = false
+            cruiseDismissedByUser = true
             carLinkManager.switchVideoTarget(VideoTarget.CENTER)
             hideClusterPresentation()
             val res = dimBridge.resetStuckDimLock()
-            carLinkManager.appendLog("Cluster DIM reset: $res")
+            carLinkManager.appendLog("Cluster DIM reset (用户强制退出): $res")
             updateManagerClusterStatus()
         }
     }
@@ -363,7 +468,6 @@ class ClusterMapController(
     }
 
     private fun hideClusterPresentation() {
-        telemetryBridge.stop()
         try {
             presentation?.dismiss()
         } catch (_: Throwable) {
