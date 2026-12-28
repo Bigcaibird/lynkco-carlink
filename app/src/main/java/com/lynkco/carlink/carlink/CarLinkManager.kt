@@ -236,6 +236,7 @@ class CarLinkManager(
             }
         },
         primaryFpsProvider = { if (vivoDualSwapActive) prefs.fps else resolveActiveClusterStreamSpec().fps },
+        useTcpRtpProvider = { state.peerDeviceId == "127.0.0.1" && aoaTransport.isConnected },
         onLog = { appendLog(it) },
         onStreamState = { active ->
             if (active) {
@@ -568,7 +569,7 @@ class CarLinkManager(
                         }
                     } else if (!secondaryChannelGranted && !secondaryChannelRequested) {
                         secondaryChannelRequested = true
-                        sessionServer.sendRequestNewClusterChannel(activeSecondaryPort)
+                        requestClusterChannel(activeSecondaryPort)
                     } else {
                         val phoneIp = state.peerDeviceId
                         if (phoneIp.isNotEmpty() && !clusterSink.isRtspConnected()) {
@@ -1396,7 +1397,7 @@ class CarLinkManager(
                         appendLog("CARLAUNCHER START -> ch=$secPort $launcherPkg (id=$launcherAppId) [scheme 2 switch]")
                         clusterSink.requestIdrFrame()
                     } else if (!secondaryChannelGranted) {
-                        sessionServer.sendRequestNewClusterChannel(activeSecondaryPort)
+                        requestClusterChannel(activeSecondaryPort)
                     } else {
                         val phoneIp = state.peerDeviceId
                         if (phoneIp.isNotEmpty()) {
@@ -1830,6 +1831,16 @@ class CarLinkManager(
             val delayMs = maxOf(baseDelay, teardownRemainMs)
             mainHandler.postDelayed(startAction, delayMs)
         }
+    }
+
+    private fun requestClusterChannel(port: Int) {
+        val wired = state.peerDeviceId == "127.0.0.1" && aoaTransport.isConnected
+        if (wired && !aoaTransport.announceSecondaryRtp()) {
+            secondaryChannelRequested = false
+            appendLog("AOA secondary RTP tunnel is not ready")
+            return
+        }
+        sessionServer.sendRequestNewClusterChannel(port)
     }
 
     private fun launchCarLauncherOnSecondary(reason: String) {
@@ -2319,7 +2330,7 @@ class CarLinkManager(
         secondaryChannelGranted = false
         val reqSecPort = VendorCompatPolicy.defaultSecondaryRtspPort(currentPhoneVendor())
         activeSecondaryPort = reqSecPort
-        sessionServer.sendRequestNewClusterChannel(reqSecPort)
+        requestClusterChannel(reqSecPort)
         mainHandler.postDelayed({
             if (sessionActive && !clusterSink.isRtspConnected()) {
                 appendLog("SECRTSP:$reqSecPort not connected within 5s -> switching cluster to NAVI_CARD dual-screen mode")
