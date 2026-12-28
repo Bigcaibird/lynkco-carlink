@@ -182,8 +182,13 @@ class Wifi24gTransport(
                 "mode=$mode currentType=$connectType ready=$transportReady -> targetWireType=$targetWireType safeCh=$safeChannel",
         )
         if (targetWireType == WIRE_TYPE_P2P) {
-            if (connectType == 1 && transportReady) return true
-            switchToP2pGroup(preferredChannel = safeChannel, dueToDhcpExhaustion = dhcpFailoverActive)
+            if (connectType == 1 && transportReady) {
+                // A revalidation callback would restart BLE during the existing DHCP failover.
+                if (dhcpFailoverActive) return true
+                verifyP2pGroup(safeChannel)
+            } else {
+                switchToP2pGroup(preferredChannel = safeChannel, dueToDhcpExhaustion = dhcpFailoverActive)
+            }
             return false
         }
         // Target is SoftAP (1002)
@@ -219,6 +224,40 @@ class Wifi24gTransport(
         }
         val ok = attachExistingSoftAp(carName, safeChannel, allowP2pFallback = (mode == com.lynkco.carlink.config.WirelessMode.SOFTAP_AND_P2P))
         return ok && transportReady
+    }
+
+    @SuppressLint("MissingPermission")
+    @Synchronized
+    private fun verifyP2pGroup(preferredChannel: Int) {
+        if (p2pStarting) return
+        transportReady = false
+        val manager = p2pManager
+        val groupChannel = p2pChannel
+        if (manager == null || groupChannel == null) {
+            startWifiP2pGroup(preferredChannel)
+            return
+        }
+        p2pStarting = true
+        val generation = ++p2pGen
+        try {
+            manager.requestGroupInfo(groupChannel) { group ->
+                synchronized(this) {
+                    if (generation != p2pGen) return@requestGroupInfo
+                    if (group != null && group.isGroupOwner && !group.networkName.isNullOrEmpty()) {
+                        applyP2pGroup(group, requestedChannel = preferredChannel,
+                            unrestrictedFallback = !legacyP2pChannelRestricted)
+                    } else {
+                        onLog("Wi-Fi P2P cached group is gone -> recreating before sending credentials")
+                        p2pStarting = false
+                        startWifiP2pGroup(preferredChannel)
+                    }
+                }
+            }
+        } catch (error: RuntimeException) {
+            onLog("Wi-Fi P2P cached group verification failed: ${error.javaClass.simpleName}")
+            p2pStarting = false
+            startWifiP2pGroup(preferredChannel)
+        }
     }
 
     @SuppressLint("MissingPermission")
