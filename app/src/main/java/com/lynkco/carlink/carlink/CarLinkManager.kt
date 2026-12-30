@@ -22,6 +22,7 @@ import com.lynkco.carlink.protocol.BleClientInfo
 import com.lynkco.carlink.protocol.BleDiscoveryServer
 import com.lynkco.carlink.protocol.CarIdentityPolicy
 import com.lynkco.carlink.protocol.HostapdRfHealthPolicy
+import com.lynkco.carlink.protocol.IccoaAoaTransport
 import com.lynkco.carlink.protocol.IccoaAudioPlayer
 import com.lynkco.carlink.protocol.IccoaCrypto
 import com.lynkco.carlink.protocol.IccoaProto
@@ -89,6 +90,65 @@ class CarLinkManager(
         },
     )
     private val uibcClient = UibcInputClient { appendLog(it) }
+    private val aoaTransport: IccoaAoaTransport = IccoaAoaTransport(
+        context = context,
+        carName = prefs.carName,
+        protocolCompat10Provider = { prefs.protocolCompat10 },
+        onLog = { appendLog(it) },
+        onBeforeLocalProxyBind = { port ->
+            if (port == IccoaProto.Ports.CONTROL && ::sessionServer.isInitialized) {
+                sessionServer.releaseControlServerForAoa()
+            }
+        },
+        onUsbPlugged = { product, vendor ->
+            appendLog("AOA USB plugged: $product (${vendor.displayName})")
+            if (!sessionActive) {
+                updateState {
+                    copy(
+                        phase = LinkPhase.CONNECTING,
+                        statusDetail = "检测到 USB 手机（$product），正在切换 AOA 有线通道…",
+                    )
+                }
+            }
+        },
+        onAccessoryOpened = { product, vendor ->
+            appendLog("AOA accessory opened: $product (${vendor.displayName}), awaiting phone confirmation")
+            if (!sessionActive) {
+                updateState {
+                    copy(
+                        phase = LinkPhase.CONNECTING,
+                        statusDetail = "USB AOA 已连接（$product），请在手机上确认车联弹窗…",
+                    )
+                }
+            }
+        },
+        onNetworkReady = {
+            appendLog("AOA network ready on 127.0.0.1 -> pausing BLE and awaiting phone AUTH")
+            bleServer.pauseForActiveSession()
+            if (!sessionActive) {
+                updateState {
+                    copy(
+                        phase = LinkPhase.CONNECTING,
+                        statusDetail = "USB AOA 通道已就绪，等待手机认证…",
+                    )
+                }
+            }
+        },
+        onDisconnected = { reason ->
+            appendLog("AOA disconnected: $reason")
+            if (sessionActive && state.peerDeviceId == "127.0.0.1") {
+                onSessionEnded("USB AOA 断开: $reason")
+            } else if (!sessionActive && started) {
+                bleServer.resumeAfterSession()
+                updateState {
+                    copy(
+                        phase = LinkPhase.ADVERTISING,
+                        statusDetail = "等待手机连接，配对码 ${bleServer.currentPin}",
+                    )
+                }
+            }
+        },
+    )
     private var dhcpWatchdogRunnable: Runnable? = null
     private var softApStallWatchdogRunnable: Runnable? = null
     @Volatile
@@ -116,11 +176,12 @@ class CarLinkManager(
                 (sessionServer.lastPhoneWorkModes and IccoaProto.WorkModes.MULTI_SCREEN_FUSION_2_0) != 0
         },
         useTcpRtpProvider = {
-            shouldUseTcpRtp(
-                manufacturer = bleServer.lastPhoneManufacturer,
-                model = bleServer.lastPhoneModel,
-                productName = sessionServer.lastAuthProductName,
-            )
+            (aoaTransport.isConnected && (state.peerDeviceId.isEmpty() || state.peerDeviceId == "127.0.0.1")) ||
+                shouldUseTcpRtp(
+                    manufacturer = bleServer.lastPhoneManufacturer,
+                    model = bleServer.lastPhoneModel,
+                    productName = sessionServer.lastAuthProductName,
+                )
         },
         primaryFpsProvider = { prefs.fps },
         onLog = { appendLog(it) },
@@ -175,6 +236,7 @@ class CarLinkManager(
             }
         },
         primaryFpsProvider = { if (vivoDualSwapActive) prefs.fps else resolveActiveClusterStreamSpec().fps },
+        useTcpRtpProvider = { state.peerDeviceId == "127.0.0.1" && aoaTransport.isConnected },
         onLog = { appendLog(it) },
         onStreamState = { active ->
             if (active) {
@@ -305,15 +367,22 @@ class CarLinkManager(
         sessionServer = IccoaSessionServer(
         carCertBytesProvider = { readCcdBytes() },
         carConfigProvider = { buildCarConfigSpec() },
-        pinProvider = {
-            if (bleServer.lastReconnectZeroPin) {
-                loadLastPairedPin() ?: "000000"
-            } else {
-                bleServer.currentPin
+        pinProvider = { peerIp ->
+            when {
+                peerIp == "127.0.0.1" && aoaTransport.isConnected -> aoaTransport.aoaPinCode
+                bleServer.lastReconnectZeroPin -> loadLastPairedPin() ?: "000000"
+                else -> bleServer.currentPin
             }
         },
         protocolCompat10Provider = { prefs.protocolCompat10 },
-        hasPairedPhoneProvider = { loadLastPairedPin() != null },
+        hasPairedPhoneProvider = { peerIp ->
+            if (peerIp == "127.0.0.1" && aoaTransport.isConnected) {
+                context.getSharedPreferences("lynkco_carlink_keys", Context.MODE_PRIVATE)
+                    .getBoolean("aoa_paired_ok", false)
+            } else {
+                loadLastPairedPin() != null
+            }
+        },
         authKeyPair = loadOrCreateAuthKeyPair(),
         vendorProvider = { currentPhoneVendor() },
         externalActivityMsProvider = { maxOf(primarySink.lastMediaActivityMs, clusterSink.lastMediaActivityMs) },
@@ -351,9 +420,17 @@ class CarLinkManager(
             naviInfoSeenInSession = false
             val vendor = currentPhoneVendor()
             activeSecondaryPort = VendorCompatPolicy.defaultSecondaryRtspPort(vendor)
-            appendLog("Session authenticated: vendor=${vendor.displayName} tcpRtp=${VendorCompatPolicy.useTcpRtp(vendor)} secPort=$activeSecondaryPort ip=$phoneIp")
-            if (!bleServer.lastReconnectZeroPin) {
-                saveLastPairedPin(bleServer.currentPin)
+            appendLog("Session authenticated: vendor=${currentPhoneVendor().displayName} tcpRtp=${(phoneIp == "127.0.0.1" && aoaTransport.isConnected) || VendorCompatPolicy.useTcpRtp(currentPhoneVendor())} ip=$phoneIp")
+            if (phoneIp == "127.0.0.1" && aoaTransport.isConnected) {
+                context.getSharedPreferences("lynkco_carlink_keys", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("aoa_paired_ok", true)
+                    .apply()
+            } else {
+                aoaTransport.pauseForWirelessSession()
+                if (!bleServer.lastReconnectZeroPin) {
+                    saveLastPairedPin(bleServer.currentPin)
+                }
             }
             bleServer.pauseForActiveSession()
             primarySink.connectToPhoneRtsp(phoneIp, forceReconnect = true)
@@ -493,7 +570,7 @@ class CarLinkManager(
                         }
                     } else if (!secondaryChannelGranted && !secondaryChannelRequested) {
                         secondaryChannelRequested = true
-                        sessionServer.sendRequestNewClusterChannel(activeSecondaryPort)
+                        requestClusterChannel(activeSecondaryPort)
                     } else {
                         val phoneIp = state.peerDeviceId
                         if (phoneIp.isNotEmpty() && !clusterSink.isRtspConnected()) {
@@ -1107,11 +1184,16 @@ class CarLinkManager(
         mainHandler.postDelayed(stallTask, SoftApDhcpFailoverPolicy.STALL_CHECK_DELAY_MS)
     }
 
-    fun currentPhoneVendor(): PhoneVendor = VendorCompatPolicy.detectVendor(
-        manufacturer = bleServer.lastPhoneManufacturer,
-        model = bleServer.lastPhoneModel,
-        productName = if (::sessionServer.isInitialized) sessionServer.lastAuthProductName else "",
-    )
+    fun currentPhoneVendor(): PhoneVendor {
+        if (aoaTransport.isConnected && aoaTransport.phoneVendor != PhoneVendor.GENERIC) {
+            return aoaTransport.phoneVendor
+        }
+        return VendorCompatPolicy.detectVendor(
+            manufacturer = bleServer.lastPhoneManufacturer,
+            model = bleServer.lastPhoneModel,
+            productName = if (::sessionServer.isInitialized) sessionServer.lastAuthProductName else "",
+        )
+    }
 
     private fun cancelDelayedBleResume() {
         delayedResumeBleRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1198,6 +1280,7 @@ class CarLinkManager(
         primarySink.start()
         clusterSink.start()
         bleServer.start()
+        aoaTransport.start()
     }
 
     fun ensureWirelessReady() {
@@ -1227,6 +1310,7 @@ class CarLinkManager(
         stopSensorReporter()
         centerProjectionBackgrounded = false
         bleServer.stop()
+        aoaTransport.stop()
         sessionServer.stop()
         primarySink.stop()
         clusterSink.stop()
@@ -1341,7 +1425,7 @@ class CarLinkManager(
                         appendLog("CARLAUNCHER START -> ch=$secPort $launcherPkg (id=$launcherAppId) [scheme 2 switch]")
                         clusterSink.requestIdrFrame()
                     } else if (!secondaryChannelGranted) {
-                        sessionServer.sendRequestNewClusterChannel(activeSecondaryPort)
+                        requestClusterChannel(activeSecondaryPort)
                     } else {
                         val phoneIp = state.peerDeviceId
                         if (phoneIp.isNotEmpty()) {
@@ -1775,6 +1859,16 @@ class CarLinkManager(
             val delayMs = maxOf(baseDelay, teardownRemainMs)
             mainHandler.postDelayed(startAction, delayMs)
         }
+    }
+
+    private fun requestClusterChannel(port: Int) {
+        val wired = state.peerDeviceId == "127.0.0.1" && aoaTransport.isConnected
+        if (wired && !aoaTransport.announceSecondaryRtp()) {
+            secondaryChannelRequested = false
+            appendLog("AOA secondary RTP tunnel is not ready")
+            return
+        }
+        sessionServer.sendRequestNewClusterChannel(port)
     }
 
     private fun launchCarLauncherOnSecondary(reason: String) {
@@ -2264,7 +2358,7 @@ class CarLinkManager(
         secondaryChannelGranted = false
         val reqSecPort = VendorCompatPolicy.defaultSecondaryRtspPort(currentPhoneVendor())
         activeSecondaryPort = reqSecPort
-        sessionServer.sendRequestNewClusterChannel(reqSecPort)
+        requestClusterChannel(reqSecPort)
         mainHandler.postDelayed({
             if (sessionActive && !clusterSink.isRtspConnected()) {
                 appendLog("SECRTSP:$reqSecPort not connected within 5s -> switching cluster to NAVI_CARD dual-screen mode")
@@ -2491,6 +2585,7 @@ class CarLinkManager(
         primarySink.resetSession()
         clusterSink.resetSession()
         emptyMedia.stopSilentHold()
+        aoaTransport.resumeAfterWirelessSession()
         clusterController?.onSessionDisconnected()
 
         // Ported from MiAuto VideoStarvationPolicy & ReconnectBackoff:

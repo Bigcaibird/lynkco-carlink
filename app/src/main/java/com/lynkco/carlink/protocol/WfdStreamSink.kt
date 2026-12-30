@@ -247,7 +247,7 @@ class WfdStreamSink(
                         return@Thread
                     } catch (t: Throwable) {
                         if (attempts == 1 || attempts == 10) {
-                            onLog("WFD Sink[ch=$channelId] RTSP connect #$attempts: ${t.message}")
+                            onLog("WFD Sink[ch=$channelId] RTSP connect #$attempts ($phoneIp:$targetPort): ${t.message}")
                         }
                         try { Thread.sleep(600L) } catch (_: InterruptedException) { return@Thread }
                     }
@@ -255,7 +255,7 @@ class WfdStreamSink(
             } finally {
                 rtspConnecting.set(false)
             }
-        }, "WfdRtspClient-$channelId").start()
+        }, "WfdRtspClient-$channelId-$targetPort").start()
     }
 
     fun attachSurface(newSurface: Surface?, w: Int, h: Int) {
