@@ -185,8 +185,13 @@ class WfdStreamSink(
         cachedSps = null
         cachedPps = null
         cachedSpsPps = null
+        val wasHevc = (videoMimeType == MediaFormat.MIMETYPE_VIDEO_HEVC)
+        videoMimeType = MediaFormat.MIMETYPE_VIDEO_AVC
         decodeQueue.clear()
         synchronized(codecLock) {
+            if (wasHevc) {
+                releaseCodecLocked()
+            }
             frameReleasePacer.reset()
             keyframeRepairTracker.reset()
             lastIdrFedMs = 0L
@@ -1177,12 +1182,18 @@ class WfdStreamSink(
         }
         val summary = if (scOff > 0) parseNalSummary(frameBytes) else rawSummary
         val targetMime = if (summary.isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        if (targetMime != videoMimeType) {
+        val mimeChanged = targetMime != videoMimeType
+        if (mimeChanged) {
             onLog("WFD Sink[ch=$channelId] Bitstream codec switched $videoMimeType -> $targetMime, reconfiguring decoder")
             videoMimeType = targetMime
             cachedSps = null
             cachedPps = null
             cachedSpsPps = null
+        }
+        if (summary.spsBytes != null) cachedSps = summary.spsBytes
+        if (summary.ppsBytes != null) cachedPps = summary.ppsBytes
+        if (summary.spsPpsBytes != null) cachedSpsPps = summary.spsPpsBytes
+        if (mimeChanged) {
             synchronized(codecLock) {
                 decodeQueue.clear()
                 releaseCodecLocked()
@@ -1195,9 +1206,6 @@ class WfdStreamSink(
                 }
             }
         }
-        if (summary.spsBytes != null) cachedSps = summary.spsBytes
-        if (summary.ppsBytes != null) cachedPps = summary.ppsBytes
-        if (summary.spsPpsBytes != null) cachedSpsPps = summary.spsPpsBytes
 
         if (waitingForIdr) {
             if (waitingForIdrSinceMs == 0L) {
@@ -1274,10 +1282,15 @@ class WfdStreamSink(
     private fun drainPendingOutputs() {
         var newSize: Pair<Int, Int>? = null
         var needRepairIdr = false
+        var notifyFirstFrame = false
         synchronized(codecLock) {
             val mc = codec ?: return
             try {
+                val prevRendered = framesRendered
                 newSize = drainDecoderOutputsLocked(mc)
+                if (prevRendered == 0L && framesRendered > 0L) {
+                    notifyFirstFrame = true
+                }
                 if (keyframeRepairTracker.awaitingOutput &&
                     lastIdrFedMs > 0L &&
                     System.currentTimeMillis() - lastIdrFedMs >= IDR_REPAIR_STALL_MS
@@ -1288,6 +1301,7 @@ class WfdStreamSink(
             } catch (_: Throwable) {
             }
         }
+        if (notifyFirstFrame) onFirstFrameRendered()
         newSize?.let { (vw, vh) -> onVideoSizeChanged(vw, vh) }
         if (needRepairIdr) {
             onLog("WFD Sink[ch=$channelId] IDR fed but no repair output after ${IDR_REPAIR_STALL_MS}ms -> requesting fresh IDR")
@@ -1451,7 +1465,6 @@ class WfdStreamSink(
 
     private fun onFrameReleasedForDisplay(info: MediaCodec.BufferInfo) {
         framesRendered++
-        if (framesRendered == 1L) onFirstFrameRendered()
         val repaired = keyframeRepairTracker.onFrameRendered(info.presentationTimeUs)
         if (repaired) {
             lastIdrFedMs = 0L
@@ -1470,6 +1483,7 @@ class WfdStreamSink(
         if (data.isEmpty()) return
         var needIdr = false
         var newSize: Pair<Int, Int>? = null
+        var notifyFirstFrame = false
         synchronized(codecLock) {
             var mc = codec
             if (mc == null) {
@@ -1491,6 +1505,7 @@ class WfdStreamSink(
                 // Newly initialized codec must start from an IDR keyframe
                 return@synchronized
             }
+            val prevRendered = framesRendered
             try {
                 drainDecoderOutputsLocked(activeCodec)?.let { newSize = it }
                 val myEpoch = surfaceEpoch.get()
@@ -1533,6 +1548,9 @@ class WfdStreamSink(
                     needIdr = true
                 }
                 drainDecoderOutputsLocked(activeCodec)?.let { newSize = it }
+                if (prevRendered == 0L && framesRendered > 0L) {
+                    notifyFirstFrame = true
+                }
                 if (!needIdr && keyframeRepairTracker.awaitingOutput &&
                     lastIdrFedMs > 0L &&
                     System.currentTimeMillis() - lastIdrFedMs >= IDR_REPAIR_STALL_MS
@@ -1548,6 +1566,7 @@ class WfdStreamSink(
                 needIdr = true
             }
         }
+        if (notifyFirstFrame) onFirstFrameRendered()
         newSize?.let { (vw, vh) -> onVideoSizeChanged(vw, vh) }
         if (needIdr) {
             requestIdrFrameThrottled()

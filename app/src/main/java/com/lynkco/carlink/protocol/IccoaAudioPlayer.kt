@@ -177,6 +177,9 @@ class IccoaAudioPlayer(
                             hasFocus = true
                             focusLostPermanently = false
                             lastFocusLossMs = 0L
+                            synchronized(lock) {
+                                try { audioTrack?.setVolume(1.0f) } catch (_: Throwable) {}
+                            }
                             onAudioFocusChanged?.invoke(audioType, change)
                         }
                         AudioManager.AUDIOFOCUS_LOSS -> {
@@ -186,13 +189,19 @@ class IccoaAudioPlayer(
                             onLog("AUDIO[type=$audioType] AudioFocus lost permanently (change=$change)")
                             onAudioFocusChanged?.invoke(audioType, change)
                         }
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                             hasFocus = false
                             val ts = SystemClock.elapsedRealtime()
                             lastFocusAttemptMs = ts
                             lastFocusLossMs = ts
                             onLog("AUDIO[type=$audioType] AudioFocus lost transiently (change=$change)")
+                            onAudioFocusChanged?.invoke(audioType, change)
+                        }
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                            synchronized(lock) {
+                                try { audioTrack?.setVolume(0.25f) } catch (_: Throwable) {}
+                            }
+                            onLog("AUDIO[type=$audioType] AudioFocus ducking (change=$change)")
                             onAudioFocusChanged?.invoke(audioType, change)
                         }
                     }
@@ -495,7 +504,10 @@ class IccoaAudioPlayer(
     @Volatile
     private var activeSessionKeyProvider: (() -> ByteArray?)? = null
     private val micRunning = AtomicBoolean(false)
+    private val micGen = AtomicLong(0L)
     private var micThread: Thread? = null
+    @Volatile
+    private var activeMicRecorder: AudioRecord? = null
     private val micLock = Any()
     private val rxFrames = AtomicLong(0)
     @Volatile
@@ -570,19 +582,23 @@ class IccoaAudioPlayer(
     }
 
     @SuppressLint("MissingPermission")
-    fun startMicrophone(sampleRate: Int = 16000, channelMask: Int = 16, encodingFormat: Int = 2) {
+    fun startMicrophone(
+        sampleRate: Int = 16000,
+        channelMask: Int = IccoaProto.ChannelMask.MONO,
+        encodingFormat: Int = IccoaProto.EncodingFormat.PCM_16BIT,
+    ) {
         stopMicrophone()
         if (!running.get()) {
             onLog("MIC uplink skipped: MEDIA channel not connected")
             return
         }
         val sr = if (sampleRate in 8000..48000) sampleRate else 16000
-        val chConfig = if (channelMask == AudioFormat.CHANNEL_IN_STEREO || channelMask == 2) {
+        val chConfig = if (channelMask == AudioFormat.CHANNEL_IN_STEREO || channelMask == IccoaProto.ChannelMask.STEREO) {
             AudioFormat.CHANNEL_IN_STEREO
         } else {
             AudioFormat.CHANNEL_IN_MONO
         }
-        val enc = if (encodingFormat == AudioFormat.ENCODING_PCM_8BIT) {
+        val enc = if (encodingFormat == AudioFormat.ENCODING_PCM_8BIT || encodingFormat == IccoaProto.EncodingFormat.PCM_8BIT) {
             AudioFormat.ENCODING_PCM_8BIT
         } else {
             AudioFormat.ENCODING_PCM_16BIT
@@ -598,6 +614,7 @@ class IccoaAudioPlayer(
         val chunkBytes = ((sr / 50) * channels * bytesPerSample).coerceAtLeast(640)
         val recordBufBytes = maxOf(minBuf * 2, chunkBytes * 4)
         synchronized(micLock) {
+            val myGen = micGen.incrementAndGet()
             micRunning.set(true)
             micThread = Thread({
                 var recorder: AudioRecord? = null
@@ -614,17 +631,33 @@ class IccoaAudioPlayer(
                         onLog("MIC uplink AudioRecord init failed (sr=$sr ch=$channels)")
                         return@Thread
                     }
+                    if (!micRunning.get() || micGen.get() != myGen) {
+                        rec.release()
+                        return@Thread
+                    }
                     recorder = rec
+                    activeMicRecorder = rec
                     rec.startRecording()
-                    onLog("MIC uplink started (sr=$sr ch=$channels chunk=${chunkBytes}B)")
+                    onLog("MIC uplink started (sr=$sr ch=$channels enc=$enc chunk=${chunkBytes}B)")
                     val buf = ByteArray(chunkBytes)
                     var sentFrames = 0L
-                    while (micRunning.get() && running.get()) {
+                    var waitingMediaSinceMs = 0L
+                    while (micRunning.get() && micGen.get() == myGen && running.get()) {
                         val read = rec.read(buf, 0, buf.size)
                         if (read <= 0) {
                             if (read < 0) break
                             continue
                         }
+                        if (mediaOut == null) {
+                            val now = SystemClock.elapsedRealtime()
+                            if (waitingMediaSinceMs == 0L) waitingMediaSinceMs = now
+                            if (now - waitingMediaSinceMs > 3_000L) {
+                                onLog("MIC uplink timed out waiting for MEDIA output stream")
+                                break
+                            }
+                            continue
+                        }
+                        waitingMediaSinceMs = 0L
                         val pcm = if (read == buf.size) buf.copyOf() else buf.copyOfRange(0, read)
                         if (!sendMicPcmFrame(pcm)) break
                         sentFrames++
@@ -635,14 +668,22 @@ class IccoaAudioPlayer(
                 } catch (se: SecurityException) {
                     onLog("MIC uplink permission denied (RECORD_AUDIO): ${se.message}")
                 } catch (t: Throwable) {
-                    if (micRunning.get()) onLog("MIC uplink error: ${t.message}")
+                    if (micRunning.get() && micGen.get() == myGen) onLog("MIC uplink error: ${t.message}")
                 } finally {
-                    micRunning.set(false)
+                    synchronized(micLock) {
+                        if (micGen.get() == myGen) {
+                            micRunning.set(false)
+                            micThread = null
+                        }
+                        if (activeMicRecorder === recorder) {
+                            activeMicRecorder = null
+                        }
+                    }
                     try { recorder?.stop() } catch (_: Throwable) {}
                     try { recorder?.release() } catch (_: Throwable) {}
-                    onLog("MIC uplink stopped")
+                    onLog("MIC uplink stopped (gen=$myGen)")
                 }
-            }, "IccoaMicTx").apply {
+            }, "IccoaMicTx-$myGen").apply {
                 isDaemon = true
                 start()
             }
@@ -650,11 +691,16 @@ class IccoaAudioPlayer(
     }
 
     fun stopMicrophone() {
+        val recToStop: AudioRecord?
         synchronized(micLock) {
+            micGen.incrementAndGet()
             micRunning.set(false)
+            recToStop = activeMicRecorder
+            activeMicRecorder = null
             micThread?.interrupt()
             micThread = null
         }
+        try { recToStop?.stop() } catch (_: Throwable) {}
     }
 
     fun sendMicPcmFrame(pcmBytes: ByteArray): Boolean {

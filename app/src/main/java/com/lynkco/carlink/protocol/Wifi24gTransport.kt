@@ -237,15 +237,32 @@ class Wifi24gTransport(
             startWifiP2pGroup(preferredChannel)
             return
         }
+        cancelP2pTimeout()
         p2pStarting = true
         val generation = ++p2pGen
+        val timeoutTask = Runnable {
+            synchronized(this) {
+                p2pTimeoutRunnable = null
+                if (generation == p2pGen && p2pStarting) {
+                    onLog("Wi-Fi P2P cached group verification timed out (3s) -> recreating group")
+                    p2pStarting = false
+                    startWifiP2pGroup(preferredChannel)
+                }
+            }
+        }
+        p2pTimeoutRunnable = timeoutTask
+        mainHandler.postDelayed(timeoutTask, 3_000L)
         try {
             manager.requestGroupInfo(groupChannel) { group ->
                 synchronized(this) {
                     if (generation != p2pGen) return@requestGroupInfo
+                    cancelP2pTimeout()
                     if (group != null && group.isGroupOwner && !group.networkName.isNullOrEmpty()) {
-                        applyP2pGroup(group, requestedChannel = preferredChannel,
-                            unrestrictedFallback = !legacyP2pChannelRestricted)
+                        applyP2pGroup(
+                            group,
+                            requestedChannel = preferredChannel,
+                            unrestrictedFallback = !legacyP2pChannelRestricted,
+                        )
                     } else {
                         onLog("Wi-Fi P2P cached group is gone -> recreating before sending credentials")
                         p2pStarting = false
@@ -254,6 +271,7 @@ class Wifi24gTransport(
                 }
             }
         } catch (error: RuntimeException) {
+            cancelP2pTimeout()
             onLog("Wi-Fi P2P cached group verification failed: ${error.javaClass.simpleName}")
             p2pStarting = false
             startWifiP2pGroup(preferredChannel)

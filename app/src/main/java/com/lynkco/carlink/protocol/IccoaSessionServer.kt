@@ -62,19 +62,19 @@ class IccoaSessionServer(
         vendorProvider = vendorProvider,
         onLog = onLog,
         onAudioFocusChanged = { audioType, focusChange ->
-            val policyMode = when (focusChange) {
-                AudioManager.AUDIOFOCUS_LOSS,
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> IccoaProto.AudioPolicyMode.PAUSE_ON_FOCUS_LOSS
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> IccoaProto.AudioPolicyMode.DUCK
-                else -> IccoaProto.AudioPolicyMode.NORMAL
+            if (audioType == IccoaAudioPlayer.STREAM_CAST_MUSIC && focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+                sendVrCmd(IccoaProto.VrCmd.MUSIC_PAUSE, source = "audio_focus")
             }
-            sendAudioPlayerControl(audioType, policyMode)
         },
     )
 
     private var certServer: ServerSocket? = null
     private var authServer: ServerSocket? = null
+    @Volatile
     private var controlServer: ServerSocket? = null
+    @Volatile
+    private var controlReleasedForAoa: Boolean = false
+    private val controlServerLock = Any()
 
     @Volatile
     private var activeControlSocket: Socket? = null
@@ -147,23 +147,53 @@ class IccoaSessionServer(
      * hosts 57219, so AOA's local proxy can bind 127.0.0.1:57219 without EADDRINUSE or loopback.
      */
     fun releaseControlServerForAoa() {
-        val srv = controlServer ?: return
-        controlServer = null
+        val srv = synchronized(controlServerLock) {
+            controlReleasedForAoa = true
+            val existing = controlServer
+            controlServer = null
+            existing
+        } ?: return
         try { srv.close() } catch (_: Throwable) {}
         onLog("Released Car CONTROL ServerSocket(57219) for USB AOA phone-hosted proxy")
     }
 
+    /**
+     * Restores the Car-side CONTROL ServerSocket (57219) after a USB AOA session disconnects
+     * so subsequent wireless sessions can accept phone-initiated control connections again.
+     */
+    fun restoreControlServerAfterAoa() {
+        val shouldRestart = synchronized(controlServerLock) {
+            if (!running.get() || !controlReleasedForAoa) {
+                false
+            } else {
+                controlReleasedForAoa = false
+                controlServer == null
+            }
+        }
+        if (shouldRestart) {
+            onLog("Restoring Car CONTROL ServerSocket(57219) after USB AOA disconnect")
+            Thread({ acceptLoop(IccoaProto.Ports.CONTROL, "Control") { handleControlSocket(it) } }, "IccoaCtrl").start()
+        }
+    }
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        synchronized(controlServerLock) {
+            controlReleasedForAoa = false
+        }
         try { certServer?.close() } catch (_: Throwable) {}
         try { authServer?.close() } catch (_: Throwable) {}
         try { controlServer?.close() } catch (_: Throwable) {}
         try { activeControlSocket?.close() } catch (_: Throwable) {}
         try { activeSensorSocket?.close() } catch (_: Throwable) {}
+        certServer = null
+        authServer = null
+        controlServer = null
         activeControlSocket = null
         activeSensorSocket = null
         activeSensorSessionGen = 0L
         sensorOut = null
+        forceNormalPairingOnNextQuickReconnect = false
         sessionCompat1x = protocolCompat10Provider()
         audioPlayer.disconnect()
         controlOut = null
@@ -422,8 +452,8 @@ class IccoaSessionServer(
     fun sendAwakenVoiceAssistant(
         pcmData: ByteArray = ByteArray(0),
         sampleRate: Int = 16000,
-        channelMask: Int = 16,
-        encodingFormat: Int = 2,
+        channelMask: Int = IccoaProto.ChannelMask.MONO,
+        encodingFormat: Int = IccoaProto.EncodingFormat.PCM_16BIT,
         source: String = "",
     ): Boolean {
         if (controlOut == null) return false
@@ -469,7 +499,6 @@ class IccoaSessionServer(
 
     fun sendAudioPlayerControl(
         audioType: Int,
-        policyMode: Int,
         bufferingCount: Int = 0,
         speedAdjustStep: Int = 0,
     ): Boolean {
@@ -480,12 +509,11 @@ class IccoaSessionServer(
             messageType = MessageType.SEND,
             payload = IccoaProto.encodeAudioPlayerControl(
                 audioType = audioType,
-                policyMode = policyMode,
                 bufferingCount = bufferingCount,
                 speedAdjustStep = speedAdjustStep,
             ),
         )
-        sendControlFrame(frame, "AudioPlayerControl(type=$audioType, policy=$policyMode)")
+        sendControlFrame(frame, "AudioPlayerControl(type=$audioType, buf=$bufferingCount, step=$speedAdjustStep)")
         return true
     }
 
@@ -625,7 +653,13 @@ class IccoaSessionServer(
             when (port) {
                 IccoaProto.Ports.CERT -> certServer = server
                 IccoaProto.Ports.AUTH -> authServer = server
-                IccoaProto.Ports.CONTROL -> controlServer = server
+                IccoaProto.Ports.CONTROL -> synchronized(controlServerLock) {
+                    if (controlReleasedForAoa) {
+                        try { server.close() } catch (_: Throwable) {}
+                        return
+                    }
+                    controlServer = server
+                }
             }
             onLog("ICCOA $name server listening on port $port")
             while (running.get()) {
@@ -639,7 +673,9 @@ class IccoaSessionServer(
                 onPortConflict?.invoke(port, name)
             }
         } catch (t: Throwable) {
-            if (running.get()) onLog("ICCOA $name accept error: ${t.javaClass.simpleName}: ${t.message}")
+            if (running.get() && !(port == IccoaProto.Ports.CONTROL && controlReleasedForAoa)) {
+                onLog("ICCOA $name accept error: ${t.javaClass.simpleName}: ${t.message}")
+            }
         }
     }
 
@@ -811,6 +847,7 @@ class IccoaSessionServer(
                             break
                         }
                         sessionKey = key
+                        forceNormalPairingOnNextQuickReconnect = false
                         lastAuthResult = "confirm-verified(ip=$decryptedIp)"
                         onLog("AUTH confirm verified! cipher=${cipher.size}B decrypted='$decryptedIp' -> PIN & ECDH VERIFIED")
                         pendingSharedSecret?.let { shared ->

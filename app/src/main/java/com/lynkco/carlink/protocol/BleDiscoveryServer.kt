@@ -344,8 +344,17 @@ class BleDiscoveryServer(
         }
     }
 
+    @Volatile
+    private var carWithAdvertising = false
+
     private val carWithAdvertiseCallback = object : AdvertiseCallback() {
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+            carWithAdvertising = true
+            onLog("Parallel CarWith 1.6 advertisement started")
+        }
+
         override fun onStartFailure(errorCode: Int) {
+            carWithAdvertising = false
             onLog("Parallel CarWith advertisement failed: $errorCode")
         }
     }
@@ -442,10 +451,14 @@ class BleDiscoveryServer(
         } catch (t: Throwable) {
             onLog("BLE stopAdvertising exception: ${t.message}")
         }
-        try {
-            advertiser?.stopAdvertising(carWithAdvertiseCallback)
-        } catch (error: RuntimeException) {
-            onLog("BLE stop CarWith advertisement failed: ${error.message}")
+        if (carWithAdvertising) {
+            try {
+                advertiser?.stopAdvertising(carWithAdvertiseCallback)
+            } catch (error: RuntimeException) {
+                onLog("BLE stop CarWith advertisement failed: ${error.message}")
+            } finally {
+                carWithAdvertising = false
+            }
         }
         isAdvertising = false
     }

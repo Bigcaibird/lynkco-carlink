@@ -36,8 +36,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class IccoaAoaTransport(
     private val context: Context,
-    private val carName: String,
-    private val protocolCompat10Provider: () -> Boolean,
+    private val carNameProvider: () -> String,
+    private val protocolCompat10Provider: () -> Boolean = { false },
     private val onLog: (String) -> Unit,
     private val onBeforeLocalProxyBind: (port: Int) -> Unit = {},
     private val onUsbPlugged: (productName: String, vendor: PhoneVendor) -> Unit,
@@ -53,7 +53,9 @@ class IccoaAoaTransport(
     private val secondaryRtpAnnounced = AtomicBoolean(false)
     private val writeLock = Any()
     private val scanLock = Any()
-    private val dynamicChannelSeq = AtomicInteger(16)
+    // Car-initiated channel IDs allocate from 128..239 to avoid colliding with phone-allocated
+    // channel IDs (typically starting from 2..N) in the shared tunnelsByChannel map.
+    private val carChannelSeq = AtomicInteger(CAR_CHANNEL_ID_START)
     private val usbRxBuf = ByteArray(BULK_CHUNK_BYTES)
     private var usbRxPos = 0
     private var usbRxLen = 0
@@ -68,6 +70,8 @@ class IccoaAoaTransport(
     @Volatile private var detectedProduct: String = ""
     @Volatile private var permissionPendingDeviceKey: String? = null
     @Volatile private var recentlySwitchedAccessoryName: String? = null
+    @Volatile private var lastStaleResetKey: String? = null
+    @Volatile private var lastStaleResetAtMs: Long = 0L
     @Volatile private var receiverRegistered = false
     @Volatile private var scanThread: Thread? = null
     @Volatile private var readThread: Thread? = null
@@ -107,6 +111,10 @@ class IccoaAoaTransport(
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     onLog("AOA USB detached: ${device?.deviceName}")
+                    if (device == null || device.deviceName == recentlySwitchedAccessoryName) {
+                        recentlySwitchedAccessoryName = null
+                    }
+                    permissionPendingDeviceKey = null
                     val cur = currentDevice
                     if (cur != null && (device == null || (cur.vendorId == device.vendorId && cur.deviceId == device.deviceId))) {
                         teardownSession("USB 数据线已拔出")
@@ -367,11 +375,18 @@ class IccoaAoaTransport(
     }
 
     private fun tryResetStaleAccessory(mgr: UsbManager, device: UsbDevice): Boolean {
+        val devKey = "${device.vendorId}:${device.productId}:${device.deviceName}"
+        val now = System.currentTimeMillis()
+        if (lastStaleResetKey == devKey && now - lastStaleResetAtMs < STALE_RESET_COOLDOWN_MS) {
+            return false
+        }
         val conn = mgr.openDevice(device) ?: return false
         return try {
             val m = UsbDeviceConnection::class.java.getDeclaredMethod("resetDevice")
             m.isAccessible = true
             m.invoke(conn)
+            lastStaleResetKey = devKey
+            lastStaleResetAtMs = now
             onLog("AOA reset stale accessory ${device.deviceName} -> awaiting re-attach for fresh session")
             true
         } catch (t: Throwable) {
@@ -467,8 +482,8 @@ class IccoaAoaTransport(
                 } else {
                     val tunnel = tunnelsByChannel[channelId]
                     if (tunnel != null) {
-                        if (channelId != 4) {
-                            onLog("AOA data RX: ch=$channelId len=$msgLen")
+                        if (!isHighRateMediaPort(tunnel.port)) {
+                            onLog("AOA data RX: port=${tunnel.port} ch=$channelId len=$msgLen")
                         }
                         tunnel.writeToLocalSocket(body, 0, msgLen)
                     } else {
@@ -626,6 +641,8 @@ class IccoaAoaTransport(
         epIn = null
         epOut = null
         currentDevice = null
+        recentlySwitchedAccessoryName = null
+        permissionPendingDeviceKey = null
         detectedVendor = PhoneVendor.GENERIC
         detectedProduct = ""
 
@@ -646,27 +663,32 @@ class IccoaAoaTransport(
         val carIdHex = carIdBytes.joinToString("") { "%02x".format(Locale.US, it.toInt() and 0xFF) }.take(12)
         // Must match vendor_id + product_id inside assets/iccoa2/ccd.data ("0001" + "0001").
         val modelId = "00010001"
-        val shortName = truncateUtf8(carName, 16)
+        val shortName = truncateUtf8(carNameProvider(), 16)
         val carIdB64 = Base64.encodeToString(carIdBytes.copyOf(6), Base64.NO_WRAP).take(12)
         // USB AOA launcher on OPPO/vivo/Xiaomi expects "1.5" in the AOA serial string
         // (matching AuthResponse ver=1281 so AUTH_CONFIRM succeeds immediately without toggling compat mode).
-        val protoVer = "1.5"
+        val protoVer = if (protocolCompat10Provider()) "1.5" else "1.5"
         // Must be non-empty ("0000") so Java String.split(";") on the phone yields 6 fields.
         val vendorData = "0000"
         return "$carIdHex;$modelId;$shortName;$carIdB64;$protoVer;$vendorData"
     }
 
-    private fun allocateChannelId(port: Int): Int = when (port) {
-        IccoaProto.Ports.CONTROL -> 2
-        IccoaProto.Ports.RTSP_PRIMARY -> 3
-        IccoaProto.Ports.RTP_PRIMARY -> 4
-        IccoaProto.Ports.UIBC -> 5
-        IccoaProto.Ports.MEDIA -> 6
-        IccoaProto.Ports.AUTH -> 7
-        IccoaProto.Ports.SENSOR -> 8
-        IccoaProto.Ports.CERT -> 9
-        else -> dynamicChannelSeq.getAndIncrement()
+    internal fun allocateChannelId(occupied: Set<Int> = tunnelsByChannel.keys): Int {
+        val span = CAR_CHANNEL_ID_MAX - CAR_CHANNEL_ID_START + 1
+        for (attempt in 0 until span) {
+            val raw = carChannelSeq.getAndIncrement()
+            val candidate = CAR_CHANNEL_ID_START + (Math.floorMod(raw - CAR_CHANNEL_ID_START, span))
+            if (!occupied.contains(candidate)) {
+                return candidate
+            }
+        }
+        return CAR_CHANNEL_ID_START
     }
+
+    private fun isHighRateMediaPort(port: Int): Boolean =
+        port == IccoaProto.Ports.RTP_PRIMARY ||
+            port == IccoaProto.Ports.RTP_SECONDARY_CLUSTER ||
+            port == IccoaProto.Ports.MEDIA
 
     private fun registerReceiverIfNeeded() {
         if (receiverRegistered) return
@@ -691,7 +713,7 @@ class IccoaAoaTransport(
     }
 
     private abstract inner class LocalTunnel(
-        protected val port: Int,
+        val port: Int,
         protected val msgType: Int,
     ) {
         @Volatile protected var active = true
@@ -734,7 +756,7 @@ class IccoaAoaTransport(
                     if (totalLen > 20 && !readExact(input, frameBuf, 20, totalLen - 20)) return
                     writeIntBE(totalLen, header, 4)
                     val ok = sendFrame(header, frameBuf, totalLen)
-                    if (port != IccoaProto.Ports.RTP_PRIMARY) {
+                    if (!isHighRateMediaPort(port)) {
                         onLog("AOA data TX(ucar): port=$port ch=$chId len=$totalLen ok=$ok")
                     }
                     if (!ok) return
@@ -750,7 +772,7 @@ class IccoaAoaTransport(
                         for (i in n until 8) rawBuf[i] = 0
                     }
                     val ok = sendFrame(header, rawBuf, wireLen)
-                    if (port != IccoaProto.Ports.RTP_PRIMARY) {
+                    if (!isHighRateMediaPort(port)) {
                         onLog("AOA data TX(raw): port=$port ch=$chId len=$n ok=$ok")
                     }
                     if (!ok) return
@@ -797,7 +819,7 @@ class IccoaAoaTransport(
                         client.sendBufferSize = SOCKET_BUF_BYTES
                         client.receiveBufferSize = SOCKET_BUF_BYTES
                         closeSocketOnly()
-                        val chId = allocateChannelId(port)
+                        val chId = allocateChannelId()
                         channelId = chId
                         socket = client
                         val input = BufferedInputStream(client.getInputStream())
@@ -816,6 +838,10 @@ class IccoaAoaTransport(
                     if (active && connected.get()) {
                         onLog("AOA local server[$port] stopped: ${t.message}")
                     }
+                } finally {
+                    tunnelsByPort.remove(port, this)
+                    runCatching { serverSocket?.close() }
+                    serverSocket = null
                 }
             }, "IccoaAoaSrv-$port").apply { isDaemon = true }.start()
         }
@@ -897,6 +923,9 @@ class IccoaAoaTransport(
         private const val AOA_URI = "http://www.iccoa.cn/"
 
         private const val CONTROL_CHANNEL_ID = 1
+        private const val CAR_CHANNEL_ID_START = 128
+        private const val CAR_CHANNEL_ID_MAX = 239
+        private const val STALE_RESET_COOLDOWN_MS = 10_000L
         private const val SOCKET_TYPE_SERVER = 1
         private const val SOCKET_TYPE_CLIENT = 2
         private const val MSG_TYPE_UCAR = 1

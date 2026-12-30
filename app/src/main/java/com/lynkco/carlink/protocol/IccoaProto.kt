@@ -197,11 +197,30 @@ object IccoaProto {
         const val HOLDING = 8
     }
 
-    // AudioPlayerControl.policyMode (0 = normal/allow, 1 = pause/duck on focus loss)
-    object AudioPolicyMode {
-        const val NORMAL = 0
-        const val PAUSE_ON_FOCUS_LOSS = 1
-        const val DUCK = 2
+    // ucar.proto ChannelMask enum
+    object ChannelMask {
+        const val UNKNOWN = 0
+        const val MONO = 1
+        const val STEREO = 2
+        const val OUT_5POINT1 = 3
+        const val OUT_7POINT1POINT4 = 4
+    }
+
+    // ucar.proto EncodingFormat enum
+    object EncodingFormat {
+        const val UNKNOWN = 0
+        const val PCM_8BIT = 1
+        const val PCM_16BIT = 2
+        const val PCM_24BIT_PACKED = 3
+        const val PCM_32BIT = 4
+        const val PCM_FLOAT = 5
+    }
+
+    // ucar.proto GyroScope.GyroType enum
+    object GyroType {
+        const val UNKNOWN = 0
+        const val SINGLE = 1
+        const val THREE = 2
     }
 
     data class CallInfoMsg(
@@ -217,8 +236,8 @@ object IccoaProto {
     data class MicrophoneStateMsg(
         val active: Boolean,
         val sampleRate: Int = 16000,
-        val channelMask: Int = 16, // AudioFormat.CHANNEL_IN_MONO
-        val encodingFormat: Int = 2, // AudioFormat.ENCODING_PCM_16BIT
+        val channelMask: Int = ChannelMask.MONO,
+        val encodingFormat: Int = EncodingFormat.PCM_16BIT,
     )
 
     data class PhoneNotificationMsg(
@@ -742,8 +761,8 @@ object IccoaProto {
     fun decodeNotifyMicrophoneState(bytes: ByteArray): MicrophoneStateMsg {
         var active = false
         var sampleRate = 16000
-        var channelMask = 16
-        var encodingFormat = 2
+        var channelMask = ChannelMask.MONO
+        var encodingFormat = EncodingFormat.PCM_16BIT
         for (f in ProtoWire.readFields(bytes)) {
             when (f.number) {
                 1 -> active = f.varint != 0L
@@ -755,26 +774,39 @@ object IccoaProto {
         return MicrophoneStateMsg(
             active = active,
             sampleRate = if (sampleRate in 8000..48000) sampleRate else 16000,
-            channelMask = if (channelMask > 0) channelMask else 16,
-            encodingFormat = if (encodingFormat > 0) encodingFormat else 2,
+            channelMask = if (channelMask > 0) channelMask else ChannelMask.MONO,
+            encodingFormat = if (encodingFormat > 0) encodingFormat else EncodingFormat.PCM_16BIT,
         )
     }
 
     fun encodeAwakenVoiceAssistant(
         pcmData: ByteArray = ByteArray(0),
         sampleRate: Int = 16000,
-        channelMask: Int = 16,
-        encodingFormat: Int = 2,
+        channelMask: Int = ChannelMask.MONO,
+        encodingFormat: Int = EncodingFormat.PCM_16BIT,
         timestampMs: Long = System.currentTimeMillis(),
         source: String = "",
-    ): ByteArray = ProtoWire.Writer().apply {
-        if (pcmData.isNotEmpty()) writeBytes(1, pcmData)
-        writeInt32(2, sampleRate)
-        writeInt32(3, channelMask)
-        writeInt32(4, encodingFormat)
-        writeVarintField(5, timestampMs)
-        if (source.isNotEmpty()) writeString(6, source)
-    }.toByteArray()
+    ): ByteArray {
+        val protoChannelMask = when (channelMask) {
+            16 -> ChannelMask.MONO
+            12 -> ChannelMask.STEREO
+            in 1..4 -> channelMask
+            else -> ChannelMask.MONO
+        }
+        val protoEncoding = when (encodingFormat) {
+            3 -> EncodingFormat.PCM_8BIT
+            in 1..5 -> encodingFormat
+            else -> EncodingFormat.PCM_16BIT
+        }
+        return ProtoWire.Writer().apply {
+            if (pcmData.isNotEmpty()) writeBytes(1, pcmData)
+            writeInt32(2, sampleRate)
+            writeInt32(3, protoChannelMask)
+            writeInt32(4, protoEncoding)
+            writeVarintField(5, timestampMs)
+            if (source.isNotEmpty()) writeString(6, source)
+        }.toByteArray()
+    }
 
     fun encodeVrCmdToPhone(cmd: Int, source: String = ""): ByteArray = ProtoWire.Writer().apply {
         writeInt32Force(1, cmd)
@@ -785,16 +817,15 @@ object IccoaProto {
         writeBoolForce(1, isVrActive)
     }.toByteArray()
 
+    /** ControlMethod.AUDIO_PLAYER_CONTROL (17): audio_type (1), buffering_count (2), speed_adjust_step (3). */
     fun encodeAudioPlayerControl(
         audioType: Int,
-        policyMode: Int = AudioPolicyMode.NORMAL,
         bufferingCount: Int = 0,
         speedAdjustStep: Int = 0,
     ): ByteArray = ProtoWire.Writer().apply {
         writeInt32Force(1, audioType)
         if (bufferingCount != 0) writeInt32(2, bufferingCount)
         if (speedAdjustStep != 0) writeInt32(3, speedAdjustStep)
-        writeInt32Force(4, policyMode)
     }.toByteArray()
 
     fun decodeCallInfo(bytes: ByteArray): CallInfoMsg {
@@ -865,7 +896,7 @@ object IccoaProto {
         y: Double,
         z: Double,
         timestampMs: Long = System.currentTimeMillis(),
-        gyroType: Int = 0,
+        gyroType: Int = GyroType.THREE,
     ): ByteArray = ProtoWire.Writer().apply {
         writeInt32Force(1, gyroType)
         writeDoubleForce(2, x)
@@ -963,9 +994,11 @@ object IccoaProto {
                     while (pos < raw.size) {
                         var res = 0
                         var shift = 0
-                        while (pos < raw.size && shift < 32) {
+                        while (pos < raw.size) {
                             val b = raw[pos++].toInt()
-                            res = res or ((b and 0x7F) shl shift)
+                            if (shift < 32) {
+                                res = res or ((b and 0x7F) shl shift)
+                            }
                             if ((b and 0x80) == 0) break
                             shift += 7
                         }

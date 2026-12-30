@@ -94,7 +94,7 @@ class CarLinkManager(
     private val uibcClient = UibcInputClient { appendLog(it) }
     private val aoaTransport: IccoaAoaTransport = IccoaAoaTransport(
         context = context,
-        carName = prefs.carName,
+        carNameProvider = { prefs.carName },
         protocolCompat10Provider = { prefs.protocolCompat10 },
         onLog = { appendLog(it) },
         onBeforeLocalProxyBind = { port ->
@@ -138,6 +138,9 @@ class CarLinkManager(
         },
         onDisconnected = { reason ->
             appendLog("AOA disconnected: $reason")
+            if (::sessionServer.isInitialized) {
+                sessionServer.restoreControlServerAfterAoa()
+            }
             if (sessionActive && state.peerDeviceId == "127.0.0.1") {
                 onSessionEnded("USB AOA 断开: $reason")
             } else if (!sessionActive && started) {
@@ -422,8 +425,9 @@ class CarLinkManager(
             naviInfoSeenInSession = false
             val vendor = currentPhoneVendor()
             activeSecondaryPort = VendorCompatPolicy.defaultSecondaryRtspPort(vendor)
-            appendLog("Session authenticated: vendor=${currentPhoneVendor().displayName} tcpRtp=${(phoneIp == "127.0.0.1" && aoaTransport.isConnected) || VendorCompatPolicy.useTcpRtp(currentPhoneVendor())} ip=$phoneIp")
-            if (phoneIp == "127.0.0.1" && aoaTransport.isConnected) {
+            val wiredAoa = phoneIp == "127.0.0.1" && aoaTransport.isConnected
+            appendLog("Session authenticated: vendor=${vendor.displayName} tcpRtp=${wiredAoa || VendorCompatPolicy.useTcpRtp(vendor)} secPort=$activeSecondaryPort ip=$phoneIp")
+            if (wiredAoa) {
                 context.getSharedPreferences("lynkco_carlink_keys", Context.MODE_PRIVATE)
                     .edit()
                     .putBoolean("aoa_paired_ok", true)
@@ -722,6 +726,9 @@ class CarLinkManager(
         },
         onCallInfoReceived = { callState = it.callState },
         onPhoneStateReceived = { ps ->
+            if (ps.callState != IccoaProto.CallState.UNKNOWN) {
+                callState = ps.callState
+            }
             updateState { copy(phoneState = ps) }
         },
         onMirrorStateChanged = { mirrorState ->
@@ -1354,6 +1361,7 @@ class CarLinkManager(
     fun setParallelCarWith(enabled: Boolean) {
         if (prefs.parallelCarWith == enabled) return
         prefs.parallelCarWith = enabled
+        appendLog("Parallel CarWith 1.6 discovery -> ${if (enabled) "enabled" else "disabled"}")
         if (started && !sessionActive) bleServer.restartAdvertise(regeneratePin = false)
     }
 
@@ -2118,17 +2126,29 @@ class CarLinkManager(
     }
 
     private val inertialSensorManager by lazy { context.getSystemService(android.hardware.SensorManager::class.java) }
+    @Volatile private var lastGyroSentMs: Long = 0L
+    @Volatile private var lastAccelSentMs: Long = 0L
     private val inertialSensorListener = object : android.hardware.SensorEventListener {
         override fun onAccuracyChanged(sensor: android.hardware.Sensor, accuracy: Int) = Unit
 
         override fun onSensorChanged(event: android.hardware.SensorEvent) {
             if (!sessionActive || !sessionServer.isSensorConnected() || event.values.size < 3) return
-            val (x, y, z) = event.values
+            val x = event.values[0].toDouble()
+            val y = event.values[1].toDouble()
+            val z = event.values[2].toDouble()
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return
+            val nowMs = android.os.SystemClock.elapsedRealtime()
             when (event.sensor.type) {
-                android.hardware.Sensor.TYPE_GYROSCOPE ->
-                    sessionServer.sendSensorGyroScope(x.toDouble(), y.toDouble(), z.toDouble())
-                android.hardware.Sensor.TYPE_ACCELEROMETER ->
-                    sessionServer.sendSensorAcceleration(x.toDouble(), y.toDouble(), z.toDouble())
+                android.hardware.Sensor.TYPE_GYROSCOPE -> {
+                    if (nowMs - lastGyroSentMs < INERTIAL_SENSOR_MIN_INTERVAL_MS) return
+                    lastGyroSentMs = nowMs
+                    sessionServer.sendSensorGyroScope(x, y, z)
+                }
+                android.hardware.Sensor.TYPE_ACCELEROMETER -> {
+                    if (nowMs - lastAccelSentMs < INERTIAL_SENSOR_MIN_INTERVAL_MS) return
+                    lastAccelSentMs = nowMs
+                    sessionServer.sendSensorAcceleration(x, y, z)
+                }
             }
         }
     }
@@ -2139,10 +2159,16 @@ class CarLinkManager(
         lastReportedGear = -1
         lastReportedSpeedKmh = -1
         lastReportedGpsTimeMs = 0L
-        inertialSensorManager?.let { manager ->
-            for (type in listOf(android.hardware.Sensor.TYPE_GYROSCOPE, android.hardware.Sensor.TYPE_ACCELEROMETER)) {
-                manager.getDefaultSensor(type)?.let { sensor ->
-                    manager.registerListener(inertialSensorListener, sensor, 200_000, mainHandler)
+        lastGyroSentMs = 0L
+        lastAccelSentMs = 0L
+        mainHandler.post {
+            if (!sessionActive) return@post
+            inertialSensorManager?.let { manager ->
+                manager.unregisterListener(inertialSensorListener)
+                for (type in listOf(android.hardware.Sensor.TYPE_GYROSCOPE, android.hardware.Sensor.TYPE_ACCELEROMETER)) {
+                    manager.getDefaultSensor(type)?.let { sensor ->
+                        manager.registerListener(inertialSensorListener, sensor, 200_000, mainHandler)
+                    }
                 }
             }
         }
@@ -2150,7 +2176,9 @@ class CarLinkManager(
     }
 
     private fun stopSensorReporter() {
-        inertialSensorManager?.unregisterListener(inertialSensorListener)
+        mainHandler.post {
+            inertialSensorManager?.unregisterListener(inertialSensorListener)
+        }
         mainHandler.removeCallbacks(sensorReportTask)
     }
 
@@ -2835,6 +2863,7 @@ class CarLinkManager(
         private const val TAG = "LynkcoCarLink20"
         private const val MAX_LOG_LINES = 2000
         private const val SENSOR_REPORT_INTERVAL_MS = 2000L
+        private const val INERTIAL_SENSOR_MIN_INTERVAL_MS = 200L
 
         /**
          * Xiaomi CarWith's native `libmicastcore.so` (`RTPSender::queueTSPackets`) asserts

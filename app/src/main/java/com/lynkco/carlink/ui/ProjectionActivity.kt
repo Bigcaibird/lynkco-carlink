@@ -653,7 +653,9 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                     coordinates.error = "请输入有效的纬度和经度"
                     return@setOnClickListener
                 }
-                if (app.carLinkManager.sendNavigationDestination(name.text.toString().trim(), "", latitude, longitude)) {
+                val destName = name.text.toString().trim().ifBlank { "导航目的地" }
+                if (app.carLinkManager.sendNavigationDestination(destName, "", latitude, longitude)) {
+                    android.widget.Toast.makeText(this, "已发送目的地到手机", android.widget.Toast.LENGTH_SHORT).show()
                     dialog.dismiss()
                 } else {
                     android.widget.Toast.makeText(this, "手机连接未就绪", android.widget.Toast.LENGTH_SHORT).show()
