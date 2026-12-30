@@ -28,6 +28,7 @@ class FusionAppsProvider : ContentProvider() {
         addURI(AUTHORITY, "icon/#", CODE_ICON)
         addURI(AUTHORITY, "navi", CODE_NAVI)
         addURI(AUTHORITY, "navi_icon", CODE_NAVI_ICON)
+        addURI(AUTHORITY, "notifications", CODE_NOTIFICATIONS)
     }
 
     override fun onCreate(): Boolean = true
@@ -124,6 +125,25 @@ class FusionAppsProvider : ContentProvider() {
                     )
                 }
             }
+            CODE_NOTIFICATIONS -> {
+                val items = mgr.getActivePhoneNotifications()
+                MatrixCursor(
+                    arrayOf("id", "is_ongoing", "title", "text", "content_intent_id", "package_name")
+                ).apply {
+                    for (n in items) {
+                        addRow(
+                            arrayOf(
+                                n.id,
+                                if (n.isOngoing) 1 else 0,
+                                n.title,
+                                n.text,
+                                n.contentIntentId,
+                                n.packageName,
+                            )
+                        )
+                    }
+                }
+            }
             else -> null
         }
     }
@@ -172,6 +192,7 @@ class FusionAppsProvider : ContentProvider() {
         CODE_ICON -> "image/png"
         CODE_NAVI -> "vnd.android.cursor.item/vnd.lynkco.carlink.navi"
         CODE_NAVI_ICON -> "image/png"
+        CODE_NOTIFICATIONS -> "vnd.android.cursor.dir/vnd.lynkco.carlink.notification"
         else -> null
     }
 
@@ -185,18 +206,27 @@ class FusionAppsProvider : ContentProvider() {
         val URI_APPS: Uri = Uri.parse("content://$AUTHORITY/apps")
         val URI_NAVI: Uri = Uri.parse("content://$AUTHORITY/navi")
         val URI_NAVI_ICON: Uri = Uri.parse("content://$AUTHORITY/navi_icon")
+        val URI_NOTIFICATIONS: Uri = Uri.parse("content://$AUTHORITY/notifications")
         const val ACTION_FUSION_STATE_CHANGED = "com.lynkco.carlink.ACTION_FUSION_STATE_CHANGED"
         const val ACTION_NAVI_STATE_CHANGED = "com.lynkco.carlink.ACTION_NAVI_STATE_CHANGED"
+        const val ACTION_NOTIFICATIONS_CHANGED = "com.lynkco.carlink.ACTION_NOTIFICATIONS_CHANGED"
         const val ACTION_LAUNCH_FUSION_APP = "com.lynkco.carlink.ACTION_LAUNCH_FUSION_APP"
+        const val ACTION_SEND_POI = "com.lynkco.carlink.ACTION_SEND_POI"
         const val EXTRA_APP_ID = "extra_app_id"
         const val EXTRA_PACKAGE_NAME = "extra_package_name"
         const val EXTRA_LABEL = "extra_label"
+        const val EXTRA_POI_NAME = "extra_poi_name"
+        const val EXTRA_POI_ADDRESS = "extra_poi_address"
+        const val EXTRA_POI_LAT = "extra_poi_lat"
+        const val EXTRA_POI_LNG = "extra_poi_lng"
+        const val EXTRA_POI_QUERY = "extra_poi_query"
 
         private const val CODE_STATE = 1
         private const val CODE_APPS = 2
         private const val CODE_ICON = 3
         private const val CODE_NAVI = 4
         private const val CODE_NAVI_ICON = 5
+        private const val CODE_NOTIFICATIONS = 6
 
         @Volatile
         private var lastNaviIconHash: Int = 0
@@ -267,6 +297,20 @@ class FusionAppsProvider : ContentProvider() {
                 putExtra("direction_icon_id", navi.directionIconId)
                 putExtra("has_icon", hasIcon)
                 putExtra("updated_at_ms", navi.updatedAtMs)
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+            }
+            runCatching { context.sendBroadcast(intent) }
+            runCatching {
+                context.sendBroadcast(Intent(intent).setPackage("ecarx.launcher3"))
+            }
+        }
+
+        fun notifyNotificationsUpdated(context: Context, count: Int) {
+            runCatching {
+                context.contentResolver.notifyChange(URI_NOTIFICATIONS, null)
+            }
+            val intent = Intent(ACTION_NOTIFICATIONS_CHANGED).apply {
+                putExtra("count", count)
                 addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
             }
             runCatching { context.sendBroadcast(intent) }

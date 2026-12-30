@@ -30,6 +30,14 @@ data class ClusterTelemetryData(
     val tireRrBar: Float? = null,
     val driverTempC: Float? = null,
     val passengerTempC: Float? = null,
+    val fuelPercent: Int? = null,
+    val fuelLiters: Float? = null,
+    val fuelCapacityLiters: Float? = null,
+    val fuelLowWarn: Boolean? = null,
+    val evBatteryPercent: Int? = null,
+    val evBatteryCapacityKwh: Float? = null,
+    val gearChar: Char? = null,
+    val hardwareNightMode: Boolean? = null,
     val mediaTitle: String = "",
     val mediaArtist: String = "",
     val mediaLyric: String = "",
@@ -91,10 +99,16 @@ class VehicleClusterDataBridge(
     private var carSignalMgr: Any? = null
     private var adaptCarHandle: Any? = null
     private var adaptCarFunction: Any? = null
+    private var adaptCarInfo: Any? = null
     private var adaptSensorMgr: Any? = null
     private var adaptTpms: Any? = null
     private var tpmsConnected: Boolean = false
     private var reflectInitialized = false
+    private var cachedFuelCapacityRaw: Float = 0f
+    private var fuelCapacityFetchedAtMs: Long = 0L
+    private var cachedEvCapacityRaw: Float = 0f
+    private var evCapacityFetchedAtMs: Long = 0L
+    private var lastValidFuelRaw: Float = Float.NaN
 
     private val mediaReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -271,12 +285,17 @@ class VehicleClusterDataBridge(
 
     private fun refreshAdaptCarSubHandles(iCar: Any) {
         adaptCarFunction = try {
-            iCar.javaClass.getMethod("getICarFunction").invoke(iCar)
+            findAccessibleMethod(iCar, "getICarFunction")?.invoke(iCar)
         } catch (_: Throwable) {
             adaptCarFunction
         }
+        adaptCarInfo = try {
+            findAccessibleMethod(iCar, "getCarInfoManager")?.invoke(iCar)
+        } catch (_: Throwable) {
+            adaptCarInfo
+        }
         adaptSensorMgr = try {
-            iCar.javaClass.getMethod("getSensorManager").invoke(iCar)
+            findAccessibleMethod(iCar, "getSensorManager")?.invoke(iCar)
         } catch (_: Throwable) {
             adaptSensorMgr
         }
@@ -403,6 +422,14 @@ class VehicleClusterDataBridge(
         var tFr = latest.tireFrBar
         var tRl = latest.tireRlBar
         var tRr = latest.tireRrBar
+        var fuelPct = latest.fuelPercent
+        var fuelLiters = latest.fuelLiters
+        var fuelCapLiters = latest.fuelCapacityLiters
+        var fuelLowWarn = latest.fuelLowWarn
+        var evBatPct = latest.evBatteryPercent
+        var evBatCapKwh = latest.evBatteryCapacityKwh
+        var gearChar = latest.gearChar
+        var hwNight = latest.hardwareNightMode
 
         if (pollFull) {
             // Priority 1: CarSignalManager getters (verified in vehicle-body-signals-read.md)
@@ -414,6 +441,9 @@ class VehicleClusterDataBridge(
                 readIntGetter(csm, "getDoorPassReSts")?.let { rrDoor = it == 1 }
                 readIntGetter(csm, "getHoodSts")?.let { hood = it == 1 }
                 readIntGetter(csm, "getTrSts")?.let { trunk = it == 1 }
+                readIntGetter(csm, "getGearSts")?.let { raw ->
+                    VehicleEnergyMath.gearCharFromSignal(raw)?.let { gearChar = it }
+                }
             } else {
                 // Priority 2: AdaptAPI BCM_FUNC_DOOR_POS (553779968) zones 1, 4, 16, 64
                 val fn = adaptCarFunction
@@ -432,6 +462,44 @@ class VehicleClusterDataBridge(
                 readFunctionFloat(fn, HVAC_FUNC_TEMP, 4)?.takeIf { it in 14f..32f }?.let { pasTemp = it }
             }
 
+            // Energy (fuel + EV SOC), low-fuel warning, gear, and hardware day/night via AdaptAPI ISensor
+            // (matches enhanced desktop AdaptapiSensors.kt / CarSignalMath.kt verified on 820A)
+            if (sm != null) {
+                val capRaw = readFuelCapacityRawCached()
+                val capL = VehicleEnergyMath.capacityLiters(capRaw)
+                if (capL != null) fuelCapLiters = capL
+                val rawFuel = readSensorFloatRaw(sm, SENSOR_FUEL_LEVEL)
+                if (rawFuel != null && rawFuel > 0f && !rawFuel.isNaN()) {
+                    lastValidFuelRaw = rawFuel
+                }
+                val fuelSource = if (!lastValidFuelRaw.isNaN()) lastValidFuelRaw else rawFuel
+                if (fuelSource != null) {
+                    VehicleEnergyMath.fuelPercentFromSensor(fuelSource, capRaw)?.let { pct ->
+                        fuelPct = pct
+                        VehicleEnergyMath.fuelLiters(pct, capRaw)?.let { fuelLiters = it }
+                    }
+                }
+                readSensorEvent(sm, SENSOR_FUEL_LOW_WARN)?.let { ev ->
+                    when (ev) {
+                        WARN_ACTIVE -> fuelLowWarn = true
+                        WARN_NORMAL -> fuelLowWarn = false
+                    }
+                }
+                if (isSensorSupported(sm, SENSOR_EV_BATTERY_SOC) != false) {
+                    val evCapRaw = readEvBatteryCapacityRawCached()
+                    VehicleEnergyMath.evBatteryCapacityKwh(evCapRaw)?.let { evBatCapKwh = it }
+                    readSensorFloatRaw(sm, SENSOR_EV_BATTERY_SOC)?.let { rawSoc ->
+                        VehicleEnergyMath.evBatteryPercentFromSensor(rawSoc)?.let { evBatPct = it }
+                    }
+                }
+                readSensorEvent(sm, SENSOR_GEAR)?.let { ev ->
+                    VehicleEnergyMath.gearCharFromEvent(ev)?.let { gearChar = it }
+                }
+                readSensorEvent(sm, SENSOR_DAY_NIGHT)?.let { ev ->
+                    VehicleEnergyMath.dayNightFromEvent(ev)?.let { hwNight = it }
+                }
+            }
+
             // TPMS 4-wheel tire pressure via verified AdaptAPI TPMS service (pos: FL=1, FR=3, RL=2, RR=4)
             val tpmsObj = adaptTpms
             if (tpmsObj != null && tpmsConnected) {
@@ -442,7 +510,7 @@ class VehicleClusterDataBridge(
                 wheels[3]?.let { tRr = it }
             }
             // Lazily retry sub-handles if Car.connect() completed asynchronously
-            if (adaptSensorMgr == null || adaptCarFunction == null) {
+            if (adaptSensorMgr == null || adaptCarFunction == null || adaptCarInfo == null) {
                 adaptCarHandle?.let { refreshAdaptCarSubHandles(it) }
             }
         }
@@ -462,6 +530,14 @@ class VehicleClusterDataBridge(
                 tireRrBar = tRr,
                 driverTempC = drvTemp,
                 passengerTempC = pasTemp,
+                fuelPercent = fuelPct,
+                fuelLiters = fuelLiters,
+                fuelCapacityLiters = fuelCapLiters,
+                fuelLowWarn = fuelLowWarn,
+                evBatteryPercent = evBatPct,
+                evBatteryCapacityKwh = evBatCapKwh,
+                gearChar = gearChar,
+                hardwareNightMode = hwNight,
             )
         }
     }
@@ -487,8 +563,8 @@ class VehicleClusterDataBridge(
     }
 
     private fun readSpeedKmhFromSensor(sm: Any): Float? = try {
-        val m = sm.javaClass.getMethod("getSensorLatestValue", Int::class.javaPrimitiveType)
-        val raw = (m.invoke(sm, SENSOR_CAR_SPEED) as? Number)?.toFloat()
+        val m = findAccessibleMethod(sm, "getSensorLatestValue", INT_CLASS)
+        val raw = (m?.invoke(sm, SENSOR_CAR_SPEED) as? Number)?.toFloat()
         if (raw != null && !raw.isNaN() && !raw.isInfinite() && raw in 0f..125.5f) {
             (raw * 3.6f).coerceIn(0f, 240f)
         } else {
@@ -498,12 +574,90 @@ class VehicleClusterDataBridge(
         null
     }
 
-    private fun readSensorFloat(sm: Any, sensorType: Int): Float? = try {
-        val m = sm.javaClass.getMethod("getSensorLatestValue", Int::class.javaPrimitiveType)
-        val v = (m.invoke(sm, sensorType) as? Number)?.toFloat()
-        if (v != null && v > 0f && !v.isNaN()) v else null
+    private fun readSensorFloatRaw(sm: Any, sensorType: Int): Float? = try {
+        val m = findAccessibleMethod(sm, "getSensorLatestValue", INT_CLASS)
+        val v = (m?.invoke(sm, sensorType) as? Number)?.toFloat()
+        if (v != null && !v.isNaN() && !v.isInfinite() && v != Float.MIN_VALUE) v else null
     } catch (_: Throwable) {
         null
+    }
+
+    private fun readSensorEvent(sm: Any, sensorType: Int): Int? = try {
+        val m = findAccessibleMethod(sm, "getSensorEvent", INT_CLASS)
+        (m?.invoke(sm, sensorType) as? Number)?.toInt()
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun isSensorSupported(sm: Any, sensorType: Int): Boolean? = try {
+        val m = findAccessibleMethod(sm, "isSensorSupported", INT_CLASS)
+        val st = m?.invoke(sm, sensorType)
+        val name = st?.javaClass?.getMethod("name")?.invoke(st)?.toString()?.lowercase()
+        when (name) {
+            "active" -> true
+            "notavailable" -> false
+            else -> null
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun readFuelCapacityRawCached(): Float {
+        val now = System.currentTimeMillis()
+        if (cachedFuelCapacityRaw > 0f && now - fuelCapacityFetchedAtMs < CAPACITY_CACHE_MS) {
+            return cachedFuelCapacityRaw
+        }
+        if (cachedFuelCapacityRaw <= 0f && fuelCapacityFetchedAtMs > 0L && now - fuelCapacityFetchedAtMs < CAPACITY_CACHE_MS) {
+            return 0f
+        }
+        fuelCapacityFetchedAtMs = now
+        val v = readCarInfoNumber(INFO_FUEL_CAPACITY)
+        if (v > 0f) cachedFuelCapacityRaw = v
+        return cachedFuelCapacityRaw
+    }
+
+    private fun readEvBatteryCapacityRawCached(): Float {
+        val now = System.currentTimeMillis()
+        if (cachedEvCapacityRaw > 0f && now - evCapacityFetchedAtMs < CAPACITY_CACHE_MS) {
+            return cachedEvCapacityRaw
+        }
+        if (cachedEvCapacityRaw <= 0f && evCapacityFetchedAtMs > 0L && now - evCapacityFetchedAtMs < CAPACITY_CACHE_MS) {
+            return 0f
+        }
+        evCapacityFetchedAtMs = now
+        val v = readCarInfoNumber(INFO_EV_BATTERY_CAPACITY)
+        if (v > 0f) cachedEvCapacityRaw = v
+        return cachedEvCapacityRaw
+    }
+
+    private fun readCarInfoNumber(infoId: Int): Float {
+        val info = adaptCarInfo ?: return 0f
+        findAccessibleMethod(info, "getCarInfoFloat", INT_CLASS)?.let { m ->
+            val v = runCatching { (m.invoke(info, infoId) as? Number)?.toFloat() }.getOrNull()
+            if (v != null && !v.isNaN() && !v.isInfinite() && v != Float.MIN_VALUE && v > 0f) return v
+        }
+        findAccessibleMethod(info, "getCarInfoInt", INT_CLASS)?.let { m ->
+            val v = runCatching { (m.invoke(info, infoId) as? Number)?.toFloat() }.getOrNull()
+            if (v != null && !v.isNaN() && !v.isInfinite() && v > 0f) return v
+        }
+        return 0f
+    }
+
+    /**
+     * Resolves a method prioritizing public interfaces over package-private AdaptAPI implementation classes
+     * (mirrors enhanced desktop AdaptapiSensors.findAccessibleMethod).
+     */
+    private fun findAccessibleMethod(obj: Any, name: String, vararg params: Class<*>): java.lang.reflect.Method? {
+        val visited = HashSet<Class<*>>()
+        val queue = ArrayDeque<Class<*>>()
+        obj.javaClass.interfaces.forEach { queue.addLast(it) }
+        while (queue.isNotEmpty()) {
+            val iface = queue.removeFirst()
+            if (!visited.add(iface)) continue
+            runCatching { iface.getMethod(name, *params) }.getOrNull()?.let { return it }
+            iface.interfaces.forEach { queue.addLast(it) }
+        }
+        return runCatching { obj.javaClass.getMethod(name, *params) }.getOrNull()
     }
 
     /**
@@ -529,14 +683,141 @@ class VehicleClusterDataBridge(
     companion object {
         private const val TAG = "VehicleClusterBridge"
         private const val POLL_INTERVAL_MS = 250L
+        private const val CAPACITY_CACHE_MS = 30_000L
+        private val INT_CLASS: Class<*> = Int::class.javaPrimitiveType ?: Int::class.java
         private const val BCM_FUNC_DOOR_POS = 553779968
         private const val HVAC_FUNC_TEMP = 268566784
-        // Verified 820A ISensor.SENSOR_TYPE_CAR_SPEED (returns m/s, *3.6 = km/h)
+        // Verified 820A/E03 AdaptAPI ISensor IDs (ported from enhanced desktop AdaptapiSensors.kt)
         private const val SENSOR_CAR_SPEED = 1048832
+        private const val SENSOR_FUEL_LEVEL = 1050112
+        private const val SENSOR_EV_BATTERY_SOC = 4210688
+        private const val SENSOR_GEAR = 2097664
+        private const val SENSOR_DAY_NIGHT = 2101248
+        private const val SENSOR_FUEL_LOW_WARN = 3145984
+        private const val WARN_NORMAL = 3145728
+        private const val WARN_ACTIVE = 3145729
+        private const val INFO_FUEL_CAPACITY = 2097408
+        private const val INFO_EV_BATTERY_CAPACITY = 2097664
         // Verified 820A AdaptAPI TPMS wheel position constants (AdaptapiTpms.kt)
         private const val TPMS_POS_FL = 1
         private const val TPMS_POS_FR = 3
         private const val TPMS_POS_RL = 2
         private const val TPMS_POS_RR = 4
+    }
+}
+
+/**
+ * Pure-Kotlin vehicle energy, gear, and hardware day/night conversion logic ported from
+ * enhanced desktop (`AdaptapiSensors.kt` / `CarSignalMath.kt`) for JVM unit testing and 820A accuracy.
+ */
+object VehicleEnergyMath {
+    const val DAY_NIGHT_MODE_DAY = 2101249
+    const val DAY_NIGHT_MODE_NIGHT = 2101250
+    const val GEAR_FIRST = 2097665
+    const val GEAR_TENTH = 2097674
+    const val GEAR_NEUTRAL = 2097680
+    const val GEAR_DRIVE = 2097696
+    const val GEAR_PARK = 2097712
+    const val GEAR_REVERSE = 2097728
+
+    /** Converts raw ISensor fuel reading + fuel capacity into 0..100%. Ignores `raw <= 0f` boot placeholder. */
+    fun fuelPercentFromSensor(raw: Float, capacityRaw: Float): Int? {
+        if (raw.isNaN() || raw.isInfinite() || raw == Float.MIN_VALUE || raw <= 0f) return null
+        val cap = if (capacityRaw.isNaN() || capacityRaw.isInfinite() || capacityRaw == Float.MIN_VALUE) 0f else capacityRaw
+        return if (cap <= 200f) {
+            if (cap <= 0f) {
+                if (raw > 100f) null else Math.round(raw).coerceIn(0, 100)
+            } else {
+                val v = if (raw > 2f * cap) raw / 1000f else raw
+                Math.round((v / cap) * 100f).coerceIn(0, 100)
+            }
+        } else {
+            var r = raw
+            if (r in 0.0001f..200f && 1000f * r <= 1.2f * cap) {
+                r *= 1000f
+            }
+            Math.round((r / cap) * 100f).coerceIn(0, 100)
+        }
+    }
+
+    /** Converts raw `INFO_FUEL_CAPACITY` (e.g. 55263 in 0.001L -> 55.263L, or <= 200 already in L) to liters. */
+    fun capacityLiters(capacityRaw: Float): Float? {
+        if (capacityRaw.isNaN() || capacityRaw.isInfinite() || capacityRaw == Float.MIN_VALUE || capacityRaw <= 0f) return null
+        return if (capacityRaw > 200f) capacityRaw / 1000f else capacityRaw
+    }
+
+    fun fuelLiters(percent: Int?, capacityRaw: Float): Float? {
+        if (percent == null || percent !in 0..100) return null
+        val cap = capacityLiters(capacityRaw) ?: return null
+        return cap * percent / 100f
+    }
+
+    /**
+     * Converts fuel percentage + optional tank capacity (L) into ICCOA `Oil` message units (0.1L per `ucar.proto`).
+     * Falls back to `(percent, 100)` when tank capacity is unavailable.
+     */
+    fun toUcarOilUnits(percent: Int?, capacityLiters: Float?): Pair<Int, Int>? {
+        if (percent == null || percent !in 0..100) return null
+        val cap = capacityLiters?.takeIf { it.isFinite() && it > 1f }
+        if (cap != null) {
+            val maxTenths = Math.round(cap * 10f).coerceAtLeast(1)
+            val curTenths = Math.round(cap * percent / 10f).coerceIn(0, maxTenths)
+            return curTenths to maxTenths
+        }
+        return percent to 100
+    }
+
+    /** Converts AdaptAPI EV SOC (`4210688`) into 0..100%, filtering negative/placeholder values. */
+    fun evBatteryPercentFromSensor(raw: Float): Int? {
+        if (raw.isNaN() || raw.isInfinite() || raw == Float.MIN_VALUE) return null
+        if (raw <= 0f || raw > 100f) return null
+        return Math.round(raw).coerceIn(1, 100)
+    }
+
+    /** Converts raw `INFO_EV_BATTERY_CAPACITY` (Wh or kWh) into kWh. */
+    fun evBatteryCapacityKwh(capacityRaw: Float): Float? {
+        if (capacityRaw.isNaN() || capacityRaw.isInfinite() || capacityRaw == Float.MIN_VALUE || capacityRaw <= 0f) return null
+        return when {
+            capacityRaw > 1000f -> capacityRaw / 1000f // Wh -> kWh
+            capacityRaw <= 300f -> capacityRaw
+            else -> null
+        }
+    }
+
+    /**
+     * Converts EV battery percentage + optional pack capacity (kWh) into ICCOA `Battery` units (0.1kWh per `ucar.proto`).
+     * Falls back to `(percent, 100)` when pack capacity is unavailable.
+     */
+    fun toUcarBatteryUnits(percent: Int?, capacityKwh: Float?): Pair<Int, Int>? {
+        if (percent == null || percent !in 0..100) return null
+        val cap = capacityKwh?.takeIf { it.isFinite() && it > 1f }
+        if (cap != null) {
+            val maxTenths = Math.round(cap * 10f).coerceAtLeast(1)
+            val curTenths = Math.round(cap * percent / 10f).coerceIn(0, maxTenths)
+            return curTenths to maxTenths
+        }
+        return percent to 100
+    }
+
+    fun gearCharFromEvent(event: Int): Char? = when (event) {
+        GEAR_PARK -> 'P'
+        GEAR_REVERSE -> 'R'
+        GEAR_NEUTRAL -> 'N'
+        GEAR_DRIVE, in GEAR_FIRST..GEAR_TENTH -> 'D'
+        else -> null
+    }
+
+    fun gearCharFromSignal(raw: Int?): Char? = when (raw) {
+        1 -> 'D'
+        2 -> 'R'
+        3 -> 'N'
+        0, 4 -> 'P'
+        else -> null
+    }
+
+    fun dayNightFromEvent(event: Int): Boolean? = when (event) {
+        DAY_NIGHT_MODE_DAY -> false
+        DAY_NIGHT_MODE_NIGHT -> true
+        else -> null
     }
 }

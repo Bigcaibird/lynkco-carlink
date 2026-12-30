@@ -83,6 +83,15 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
     private lateinit var floatingMenuCard: View
     private lateinit var floatingMenuBackdrop: View
 
+    // OEM-style floating phone notification banner (PR #6 completion)
+    private lateinit var notificationBanner: LinearLayout
+    private lateinit var ivNotifIcon: ImageView
+    private lateinit var tvNotifBadge: TextView
+    private lateinit var tvNotifTitle: TextView
+    private lateinit var tvNotifBody: TextView
+    private var activeBannerNotification: IccoaProto.PhoneNotificationMsg? = null
+    private var hideBannerRunnable: Runnable? = null
+
     private fun scheduleDim() {
         cancelDim()
         dimRunnable = Runnable {
@@ -473,6 +482,21 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                 closeFloatingMenu()
             }
         }
+        val btnRotateApp = Button(this).apply {
+            text = "旋转画面"
+            stylePillButton(this)
+            layoutParams = btnParams
+            setOnClickListener {
+                closeFloatingMenu()
+                if (!app.carLinkManager.toggleCenterAppRotation()) {
+                    android.widget.Toast.makeText(
+                        this@ProjectionActivity,
+                        "当前画面暂不支持旋转或尚未连接",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
         val btnDestination = Button(this).apply {
             text = "发送目的地"
             stylePillButton(this)
@@ -504,6 +528,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         menuCard.addView(btnPhoneMirrorToggle)
         menuCard.addView(btnClusterToggle)
         menuCard.addView(btnTune)
+        menuCard.addView(btnRotateApp)
         menuCard.addView(btnDestination)
         menuCard.addView(btnExit)
         menuCard.addView(btnCloseMenu)
@@ -517,6 +542,19 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
             ).apply {
                 bottomMargin = dp(20)
                 rightMargin = dp(20)
+            },
+        )
+
+        // Top-center OEM glass-pill phone notification banner (mirrors enhanced desktop aesthetic)
+        notificationBanner = buildPhoneNotificationBanner()
+        root.addView(
+            notificationBanner,
+            FrameLayout.LayoutParams(
+                dp(580),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                topMargin = dp(18)
             },
         )
 
@@ -623,43 +661,413 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         return super.onKeyDown(keyCode, event)
     }
 
-    private fun showDestinationDialog() {
-        val margin = (24 * resources.displayMetrics.density).toInt()
-        val fields = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(margin, 0, margin, 0)
+    private fun buildPhoneNotificationBanner(): LinearLayout {
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(22).toFloat()
+                setColor(Color.parseColor("#EC0F172A"))
+                setStroke(dp(1), Color.parseColor("#6638BDF8"))
+            }
+            elevation = dp(14).toFloat()
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener {
+                activeBannerNotification?.let { n ->
+                    app.carLinkManager.clickPhoneNotification(n.id, n.contentIntentId)
+                    hidePhoneNotificationBanner()
+                }
+            }
         }
-        val name = android.widget.EditText(this).apply { hint = "目的地名称" }
-        val coordinates = android.widget.EditText(this).apply {
-            hint = "纬度, 经度"
+
+        val iconHolder = FrameLayout(this)
+        ivNotifIcon = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+        }
+        tvNotifBadge = TextView(this).apply {
+            text = "通"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#0EA5E9"))
+            }
+        }
+        iconHolder.addView(ivNotifIcon, FrameLayout.LayoutParams(dp(40), dp(40)))
+        iconHolder.addView(tvNotifBadge, FrameLayout.LayoutParams(dp(40), dp(40)))
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        tvNotifTitle = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        tvNotifBody = TextView(this).apply {
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 13f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        textCol.addView(tvNotifTitle)
+        textCol.addView(
+            tvNotifBody,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(2) },
+        )
+
+        val btnOpen = Button(this).apply {
+            text = "查看"
+            textSize = 12f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#0284C7"))
+            }
+            setPadding(dp(12), 0, dp(12), 0)
+            setOnClickListener {
+                activeBannerNotification?.let { n ->
+                    app.carLinkManager.clickPhoneNotification(n.id, n.contentIntentId)
+                }
+                hidePhoneNotificationBanner()
+            }
+        }
+        val btnDismiss = Button(this).apply {
+            text = "✕"
+            textSize = 12f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#334155"))
+            }
+            setPadding(0, 0, 0, 0)
+            setOnClickListener {
+                activeBannerNotification?.let { n ->
+                    app.carLinkManager.dismissPhoneNotifications(listOf(n.id))
+                }
+                hidePhoneNotificationBanner()
+            }
+        }
+
+        card.addView(iconHolder, LinearLayout.LayoutParams(dp(40), dp(40)))
+        card.addView(
+            textCol,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(12)
+                marginEnd = dp(10)
+            },
+        )
+        card.addView(
+            btnOpen,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply {
+                marginEnd = dp(6)
+            },
+        )
+        card.addView(btnDismiss, LinearLayout.LayoutParams(dp(34), dp(34)))
+        return card
+    }
+
+    private fun showPhoneNotificationBanner(notification: IccoaProto.PhoneNotificationMsg) {
+        if (!::notificationBanner.isInitialized) return
+        val title = notification.title.trim().ifBlank {
+            notification.packageName.substringAfterLast('.').ifBlank { "手机通知" }
+        }
+        val body = notification.text.trim()
+        if (title.isBlank() && body.isBlank()) return
+
+        activeBannerNotification = notification
+        tvNotifTitle.text = title
+        tvNotifBody.text = body
+        tvNotifBody.visibility = if (body.isNotEmpty()) View.VISIBLE else View.GONE
+
+        val bmp = notification.iconBytes?.let {
+            try { BitmapFactory.decodeByteArray(it, 0, it.size) } catch (_: Throwable) { null }
+        }
+        if (bmp != null) {
+            ivNotifIcon.setImageBitmap(bmp)
+            ivNotifIcon.visibility = View.VISIBLE
+            tvNotifBadge.visibility = View.GONE
+        } else {
+            ivNotifIcon.visibility = View.GONE
+            tvNotifBadge.text = title.take(1)
+            tvNotifBadge.visibility = View.VISIBLE
+        }
+
+        hideBannerRunnable?.let { dimHandler.removeCallbacks(it) }
+        notificationBanner.animate().cancel()
+        notificationBanner.visibility = View.VISIBLE
+        notificationBanner.alpha = 0f
+        notificationBanner.translationY = -(24 * resources.displayMetrics.density)
+        notificationBanner.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(220)
+            .start()
+
+        val hideTask = Runnable { hidePhoneNotificationBanner() }
+        hideBannerRunnable = hideTask
+        dimHandler.postDelayed(hideTask, 8_000L)
+    }
+
+    private fun hidePhoneNotificationBanner() {
+        hideBannerRunnable?.let { dimHandler.removeCallbacks(it) }
+        hideBannerRunnable = null
+        activeBannerNotification = null
+        if (!::notificationBanner.isInitialized || notificationBanner.visibility != View.VISIBLE) return
+        notificationBanner.animate()
+            .alpha(0f)
+            .translationY(-(20 * resources.displayMetrics.density))
+            .setDuration(180)
+            .withEndAction {
+                notificationBanner.visibility = View.GONE
+                notificationBanner.translationY = 0f
+            }
+            .start()
+    }
+
+    private fun showDestinationDialog() {
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val scroll = ScrollView(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+        scroll.addView(container)
+
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val favoritesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val nameInput = android.widget.EditText(this).apply {
+            hint = "目的地名称（可选，如：西湖景区）"
             setSingleLine(true)
         }
-        fields.addView(name)
-        fields.addView(coordinates)
+        val coordInput = android.widget.EditText(this).apply {
+            hint = "粘贴高德/百度链接、geo: 或 纬度,经度（自动识别反序）"
+            setSingleLine(true)
+        }
+        val tvParseHint = TextView(this).apply {
+            text = "支持一键发送家/公司，或直接粘贴高德/百度分享链接与坐标"
+            textSize = 12f
+            setTextColor(Color.parseColor("#64748B"))
+        }
+
         val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("发送导航目的地")
-            .setView(fields)
+            .setTitle("发送导航目的地到手机")
+            .setView(scroll)
             .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton("发送", null)
+            .setPositiveButton("发送导航", null)
             .create()
+
+        fun dispatchPoi(name: String, address: String, lat: Double, lng: Double, swappedNotice: Boolean = false) {
+            if (app.carLinkManager.sendNavigationDestination(name, address, lat, lng)) {
+                val suffix = if (swappedNotice) "（已自动纠正经纬度顺序）" else ""
+                android.widget.Toast.makeText(this, "已发送「$name」到手机导航$suffix", android.widget.Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            } else {
+                android.widget.Toast.makeText(this, "手机连接未就绪，请先连接 CarLink", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        lateinit var refreshSavedViews: () -> Unit
+
+        fun styleQuickBtn(btn: Button, primary: Boolean) {
+            btn.textSize = 13f
+            btn.isAllCaps = false
+            btn.setTextColor(if (primary) Color.WHITE else Color.parseColor("#1E293B"))
+            btn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(if (primary) Color.parseColor("#0F766E") else Color.parseColor("#E2E8F0"))
+            }
+            btn.setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+
+        fun saveCurrentInput(slot: String, defaultLabel: String) {
+            val parsed = com.lynkco.carlink.protocol.PoiDestinationParser.parse(
+                input = coordInput.text.toString(),
+                explicitName = nameInput.text.toString(),
+            )
+            if (parsed == null) {
+                coordInput.error = "请先填入有效坐标、地图链接，或点「填入当前位置」"
+                return
+            }
+            val label = nameInput.text.toString().trim().ifBlank {
+                if (slot.isNotEmpty()) defaultLabel else parsed.name
+            }
+            val id = if (slot.isNotEmpty()) "slot_$slot" else "fav_${System.currentTimeMillis()}"
+            app.prefs.upsertSavedDestination(
+                com.lynkco.carlink.protocol.SavedPoiDestination(
+                    id = id,
+                    name = label,
+                    address = parsed.address,
+                    latitude = parsed.latitude,
+                    longitude = parsed.longitude,
+                    slot = slot,
+                ),
+            )
+            android.widget.Toast.makeText(this, "已保存「$label」", android.widget.Toast.LENGTH_SHORT).show()
+            refreshSavedViews()
+        }
+
+        refreshSavedViews = {
+            val saved = app.prefs.getSavedDestinations()
+            val home = saved.firstOrNull { it.slot == com.lynkco.carlink.protocol.PoiDestinationParser.SLOT_HOME }
+            val company = saved.firstOrNull { it.slot == com.lynkco.carlink.protocol.PoiDestinationParser.SLOT_COMPANY }
+            val others = saved.filter { it.slot.isBlank() }
+
+            quickRow.removeAllViews()
+            val btnHome = Button(this).apply {
+                text = if (home != null) "🏠 回家 · ${home.name}" else "🏠 设为家"
+                styleQuickBtn(this, primary = home != null)
+                setOnClickListener {
+                    if (home != null) {
+                        dispatchPoi(home.name, home.address, home.latitude, home.longitude)
+                    } else {
+                        saveCurrentInput(com.lynkco.carlink.protocol.PoiDestinationParser.SLOT_HOME, "家")
+                    }
+                }
+                setOnLongClickListener {
+                    saveCurrentInput(com.lynkco.carlink.protocol.PoiDestinationParser.SLOT_HOME, "家")
+                    true
+                }
+            }
+            val btnCompany = Button(this).apply {
+                text = if (company != null) "🏢 去公司 · ${company.name}" else "🏢 设为公司"
+                styleQuickBtn(this, primary = company != null)
+                setOnClickListener {
+                    if (company != null) {
+                        dispatchPoi(company.name, company.address, company.latitude, company.longitude)
+                    } else {
+                        saveCurrentInput(com.lynkco.carlink.protocol.PoiDestinationParser.SLOT_COMPANY, "公司")
+                    }
+                }
+                setOnLongClickListener {
+                    saveCurrentInput(com.lynkco.carlink.protocol.PoiDestinationParser.SLOT_COMPANY, "公司")
+                    true
+                }
+            }
+            quickRow.addView(btnHome, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) })
+            quickRow.addView(btnCompany, LinearLayout.LayoutParams(0, dp(40), 1f))
+
+            favoritesContainer.removeAllViews()
+            if (others.isNotEmpty()) {
+                val tvFavHeader = TextView(this).apply {
+                    text = "常用收藏（点击直发，长按删除）"
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#64748B"))
+                }
+                favoritesContainer.addView(
+                    tvFavHeader,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = dp(10); bottomMargin = dp(4) },
+                )
+                for (poi in others.take(5)) {
+                    val itemBtn = Button(this).apply {
+                        text = "📍 ${poi.name}  (${String.format(java.util.Locale.US, "%.4f, %.4f", poi.latitude, poi.longitude)})"
+                        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                        styleQuickBtn(this, primary = false)
+                        setOnClickListener {
+                            dispatchPoi(poi.name, poi.address, poi.latitude, poi.longitude)
+                        }
+                        setOnLongClickListener {
+                            app.prefs.removeSavedDestination(poi.id)
+                            android.widget.Toast.makeText(this@ProjectionActivity, "已删除「${poi.name}」", android.widget.Toast.LENGTH_SHORT).show()
+                            refreshSavedViews()
+                            true
+                        }
+                    }
+                    favoritesContainer.addView(
+                        itemBtn,
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            dp(36),
+                        ).apply { bottomMargin = dp(6) },
+                    )
+                }
+            }
+        }
+
+        val actionToolsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnUseCurrentGps = Button(this).apply {
+            text = "填入当前位置"
+            styleQuickBtn(this, primary = false)
+            setOnClickListener {
+                val loc = app.carLinkManager.getCurrentVehicleLocation()
+                if (loc != null) {
+                    coordInput.setText(String.format(java.util.Locale.US, "%.6f, %.6f", loc.first, loc.second))
+                    coordInput.error = null
+                    android.widget.Toast.makeText(this@ProjectionActivity, "已填入当前车机 GPS 坐标", android.widget.Toast.LENGTH_SHORT).show()
+                } else {
+                    android.widget.Toast.makeText(this@ProjectionActivity, "暂未获取到车机 GPS 定位", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        val btnSaveFav = Button(this).apply {
+            text = "存为收藏"
+            styleQuickBtn(this, primary = false)
+            setOnClickListener { saveCurrentInput("", "常用地点") }
+        }
+        actionToolsRow.addView(btnUseCurrentGps, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(8) })
+        actionToolsRow.addView(btnSaveFav, LinearLayout.LayoutParams(0, dp(36), 1f))
+
+        container.addView(quickRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        container.addView(favoritesContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        container.addView(
+            nameInput,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) },
+        )
+        container.addView(
+            coordInput,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) },
+        )
+        container.addView(
+            tvParseHint,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4); bottomMargin = dp(8) },
+        )
+        container.addView(actionToolsRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        refreshSavedViews()
+
         dialog.setOnShowListener {
             dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-                val parts = coordinates.text.toString().trim().split(',', '，')
-                val latitude = parts.getOrNull(0)?.trim()?.toDoubleOrNull()
-                val longitude = parts.getOrNull(1)?.trim()?.toDoubleOrNull()
-                if (parts.size != 2 || latitude == null || longitude == null ||
-                    latitude !in -90.0..90.0 || longitude !in -180.0..180.0
-                ) {
-                    coordinates.error = "请输入有效的纬度和经度"
+                val parsed = com.lynkco.carlink.protocol.PoiDestinationParser.parse(
+                    input = coordInput.text.toString(),
+                    explicitName = nameInput.text.toString(),
+                )
+                if (parsed == null) {
+                    coordInput.error = "请输入有效坐标、geo: 或地图分享链接"
                     return@setOnClickListener
                 }
-                val destName = name.text.toString().trim().ifBlank { "导航目的地" }
-                if (app.carLinkManager.sendNavigationDestination(destName, "", latitude, longitude)) {
-                    android.widget.Toast.makeText(this, "已发送目的地到手机", android.widget.Toast.LENGTH_SHORT).show()
-                    dialog.dismiss()
-                } else {
-                    android.widget.Toast.makeText(this, "手机连接未就绪", android.widget.Toast.LENGTH_SHORT).show()
-                }
+                dispatchPoi(parsed.name, parsed.address, parsed.latitude, parsed.longitude, parsed.swappedLngLat)
             }
         }
         dialog.show()
@@ -679,18 +1087,52 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
     }
 
     private fun handleExternalLaunchIntent(launchIntent: Intent?) {
-        if (launchIntent?.action != FusionAppsProvider.ACTION_LAUNCH_FUSION_APP) return
-        val appId = launchIntent.getIntExtra(FusionAppsProvider.EXTRA_APP_ID, -1)
-        val pkg = launchIntent.getStringExtra(FusionAppsProvider.EXTRA_PACKAGE_NAME).orEmpty()
-        val label = launchIntent.getStringExtra(FusionAppsProvider.EXTRA_LABEL).orEmpty()
-        if (appId <= 0 && pkg.isBlank()) return
-        // Suppress auto-opening the internal drawer because the user already picked an app on the OEM desktop
-        autoOpenedFusionForMode = true
-        fusionDrawer.visibility = View.GONE
-        val ok = app.carLinkManager.launchExternalFusionApp(appId, pkg, label)
-        if (!ok) {
-            startActivity(Intent(this, MainActivity::class.java))
-            finish()
+        if (launchIntent == null) return
+        when (launchIntent.action) {
+            FusionAppsProvider.ACTION_LAUNCH_FUSION_APP -> {
+                val appId = launchIntent.getIntExtra(FusionAppsProvider.EXTRA_APP_ID, -1)
+                val pkg = launchIntent.getStringExtra(FusionAppsProvider.EXTRA_PACKAGE_NAME).orEmpty()
+                val label = launchIntent.getStringExtra(FusionAppsProvider.EXTRA_LABEL).orEmpty()
+                if (appId <= 0 && pkg.isBlank()) return
+                // Suppress auto-opening the internal drawer because the user already picked an app on the OEM desktop
+                autoOpenedFusionForMode = true
+                fusionDrawer.visibility = View.GONE
+                val ok = app.carLinkManager.launchExternalFusionApp(appId, pkg, label)
+                if (!ok) {
+                    startActivity(Intent(this, MainActivity::class.java))
+                    finish()
+                }
+            }
+            FusionAppsProvider.ACTION_SEND_POI,
+            Intent.ACTION_VIEW -> {
+                val name = launchIntent.getStringExtra(FusionAppsProvider.EXTRA_POI_NAME).orEmpty()
+                val address = launchIntent.getStringExtra(FusionAppsProvider.EXTRA_POI_ADDRESS).orEmpty()
+                val hasExplicitCoords = launchIntent.hasExtra(FusionAppsProvider.EXTRA_POI_LAT) &&
+                    launchIntent.hasExtra(FusionAppsProvider.EXTRA_POI_LNG)
+                val parsed = if (hasExplicitCoords) {
+                    val lat = launchIntent.getDoubleExtra(FusionAppsProvider.EXTRA_POI_LAT, Double.NaN)
+                    val lng = launchIntent.getDoubleExtra(FusionAppsProvider.EXTRA_POI_LNG, Double.NaN)
+                    if (com.lynkco.carlink.protocol.PoiDestinationParser.isValidLatLng(lat, lng)) {
+                        com.lynkco.carlink.protocol.ParsedPoiDestination(
+                            name = name.ifBlank { "导航目的地" },
+                            address = address,
+                            latitude = lat,
+                            longitude = lng,
+                        )
+                    } else null
+                } else {
+                    val raw = launchIntent.getStringExtra(FusionAppsProvider.EXTRA_POI_QUERY)
+                        ?: launchIntent.dataString.orEmpty()
+                    com.lynkco.carlink.protocol.PoiDestinationParser.parse(raw, name, address)
+                }
+                if (parsed != null) {
+                    if (app.carLinkManager.sendNavigationDestination(parsed.name, parsed.address, parsed.latitude, parsed.longitude)) {
+                        android.widget.Toast.makeText(this, "已发送「${parsed.name}」到手机导航", android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        android.widget.Toast.makeText(this, "手机连接未就绪，无法发送「${parsed.name}」", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
         }
     }
 
@@ -1400,11 +1842,33 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
 
     private val testNaviReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            val nav = intent?.getBooleanExtra("navigating", true) ?: true
-            if (nav) {
-                app.carLinkManager.injectDemoNavigationForTest()
-            } else {
-                app.carLinkManager.stopDemoNavigationForTest()
+            when (intent?.action) {
+                "com.lynkco.carlink.TEST_NOTIFICATION" -> {
+                    val removeId = intent.getIntExtra("delete_id", -1)
+                    if (removeId > 0) {
+                        onPhoneNotificationsDeleted(listOf(removeId))
+                    } else {
+                        val id = intent.getIntExtra("id", 1001)
+                        val title = intent.getStringExtra("title") ?: "微信"
+                        val text = intent.getStringExtra("text") ?: "晚上七点老地方见，我已发定位到车机"
+                        showPhoneNotificationBanner(
+                            IccoaProto.PhoneNotificationMsg(
+                                id = id,
+                                title = title,
+                                text = text,
+                                packageName = "com.tencent.mm",
+                            ),
+                        )
+                    }
+                }
+                else -> {
+                    val nav = intent?.getBooleanExtra("navigating", true) ?: true
+                    if (nav) {
+                        app.carLinkManager.injectDemoNavigationForTest()
+                    } else {
+                        app.carLinkManager.stopDemoNavigationForTest()
+                    }
+                }
             }
         }
     }
@@ -1413,7 +1877,10 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         super.onStart()
         app.carLinkManager.appendLog("ProjectionActivity onStart")
         if (com.lynkco.carlink.BuildConfig.DEBUG) {
-            val filter = android.content.IntentFilter("com.lynkco.carlink.TEST_NAVI")
+            val filter = android.content.IntentFilter().apply {
+                addAction("com.lynkco.carlink.TEST_NAVI")
+                addAction("com.lynkco.carlink.TEST_NOTIFICATION")
+            }
             registerReceiver(testNaviReceiver, filter)
         }
         app.clusterController.bindHostActivity(this)
@@ -1446,6 +1913,17 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
 
     override fun onFusionAppsUpdated(apps: List<IccoaProto.PhoneAppInfo>) {
         populateFusionGrid(apps)
+    }
+
+    override fun onPhoneNotificationAdded(notification: IccoaProto.PhoneNotificationMsg) {
+        showPhoneNotificationBanner(notification)
+    }
+
+    override fun onPhoneNotificationsDeleted(ids: List<Int>) {
+        val cur = activeBannerNotification ?: return
+        if (cur.id in ids) {
+            hidePhoneNotificationBanner()
+        }
     }
 
     override fun onStateChanged(state: CarLinkState) {
@@ -1548,6 +2026,9 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
     override fun onDestroy() {
         app.carLinkManager.appendLog("ProjectionActivity onDestroy")
         cancelDim()
+        hideBannerRunnable?.let { dimHandler.removeCallbacks(it) }
+        hideBannerRunnable = null
+        activeBannerNotification = null
         activeCenterSurface?.release()
         activeCenterSurface = null
         super.onDestroy()

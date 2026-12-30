@@ -703,9 +703,26 @@ class CarLinkManager(
             }
         },
         onNotificationAdded = { notification ->
+            val count = synchronized(notificationsLock) {
+                activePhoneNotifications.removeAll { it.id == notification.id }
+                activePhoneNotifications.add(0, notification)
+                while (activePhoneNotifications.size > MAX_ACTIVE_NOTIFICATIONS) {
+                    activePhoneNotifications.removeAt(activePhoneNotifications.lastIndex)
+                }
+                activePhoneNotifications.size
+            }
+            FusionAppsProvider.notifyNotificationsUpdated(context, count)
             mainHandler.post { if (sessionActive) listeners.forEach { it.onPhoneNotificationAdded(notification) } }
         },
         onNotificationsDeleted = { ids ->
+            if (ids.isNotEmpty()) {
+                val idSet = ids.toHashSet()
+                val count = synchronized(notificationsLock) {
+                    activePhoneNotifications.removeAll { it.id in idSet }
+                    activePhoneNotifications.size
+                }
+                FusionAppsProvider.notifyNotificationsUpdated(context, count)
+            }
             mainHandler.post { if (sessionActive) listeners.forEach { it.onPhoneNotificationsDeleted(ids) } }
         },
         onNavigationReceived = { navi ->
@@ -903,6 +920,12 @@ class CarLinkManager(
     private var lastReportedSpeedKmh: Int = -1
     @Volatile
     private var lastReportedGpsTimeMs: Long = 0L
+    @Volatile
+    private var lastReportedFuelKey: String = ""
+    @Volatile
+    private var lastReportedBatteryKey: String = ""
+    private val notificationsLock = Any()
+    private val activePhoneNotifications = ArrayList<IccoaProto.PhoneNotificationMsg>()
     private val sensorReportTask = object : Runnable {
         override fun run() {
             if (!sessionActive) return
@@ -1278,22 +1301,110 @@ class CarLinkManager(
         }
     }
 
-    fun clickPhoneNotification(id: Int, actionId: Int = 0): Boolean =
-        sessionActive && sessionServer.sendClickNotification(id, actionId)
+    fun getActivePhoneNotifications(): List<IccoaProto.PhoneNotificationMsg> =
+        synchronized(notificationsLock) { activePhoneNotifications.toList() }
 
-    fun dismissPhoneNotifications(ids: List<Int>): Boolean =
-        sessionActive && sessionServer.sendDeleteNotifications(ids)
+    fun clickPhoneNotification(id: Int, actionId: Int = 0): Boolean {
+        if (!sessionActive) return false
+        val ok = sessionServer.sendClickNotification(id, actionId)
+        if (ok) {
+            removeCachedNotificationIds(listOf(id))
+        }
+        return ok
+    }
+
+    fun dismissPhoneNotifications(ids: List<Int>): Boolean {
+        if (!sessionActive || ids.isEmpty()) return false
+        val ok = sessionServer.sendDeleteNotifications(ids)
+        if (ok) {
+            removeCachedNotificationIds(ids)
+        }
+        return ok
+    }
+
+    private fun removeCachedNotificationIds(ids: List<Int>) {
+        val idSet = ids.toHashSet()
+        val count = synchronized(notificationsLock) {
+            activePhoneNotifications.removeAll { it.id in idSet }
+            activePhoneNotifications.size
+        }
+        FusionAppsProvider.notifyNotificationsUpdated(context, count)
+    }
 
     fun rotateProjectedApp(appId: Int, packageName: String, rotation: Int, width: Int, height: Int): Boolean =
         sessionActive && width > 0 && height > 0 &&
             sessionServer.sendChangeAppRotation(appId, packageName, rotation, width, height)
 
-    fun sendVehicleBattery(percent: Int) {
-        if (sessionActive && percent in 0..100) sessionServer.sendSensorBattery(percent)
+    /**
+     * Toggles the currently active center projected app between landscape (1920x1080, rot=1)
+     * and portrait (1080x1920, rot=0) via ICCOA `INVOKE_APP(UPDATE)`.
+     */
+    fun toggleCenterAppRotation(): Boolean {
+        if (!sessionActive) return false
+        val (activeId, activePkg) = synchronized(channelAppLock) {
+            (channelActiveAppId[IccoaProto.Ports.RTSP_PRIMARY] ?: 0) to
+                channelActiveAppPkg[IccoaProto.Ports.RTSP_PRIMARY].orEmpty()
+        }
+        val pkg = activePkg.ifBlank { state.centerAppPkg }
+        val resolvedId = if (activeId > 0) {
+            activeId
+        } else {
+            fusionApps.firstOrNull { pkg.isNotBlank() && it.packageName == pkg }?.appId ?: 0
+        }
+        if (resolvedId <= 0 && pkg.isBlank()) return false
+        val currentlyPortrait = state.centerVideoRotation == 0 ||
+            state.centerVideoRotation == 3 ||
+            (state.centerVideoW in 1 until state.centerVideoH)
+        val targetRot = if (currentlyPortrait) 1 else 0
+        val targetW = if (targetRot == 1) 1920 else 1080
+        val targetH = if (targetRot == 1) 1080 else 1920
+        val ok = rotateProjectedApp(resolvedId, pkg, targetRot, targetW, targetH)
+        if (ok) {
+            appendLog("Requested app rotation toggle: id=$resolvedId pkg=$pkg -> rot=$targetRot (${targetW}x${targetH})")
+        }
+        return ok
     }
 
-    fun sendVehicleFuel(percent: Int) {
-        if (sessionActive && percent in 0..100) sessionServer.sendSensorOil(percent)
+    fun sendVehicleBattery(
+        currentPower: Int,
+        maxPower: Int = 100,
+        isLowPower: Boolean = currentPower * 100 <= maxPower.coerceAtLeast(1) * 20,
+    ) {
+        if (sessionActive && maxPower > 0 && currentPower in 0..maxPower) {
+            sessionServer.sendSensorBattery(currentPower, maxPower, isLowPower)
+        }
+    }
+
+    fun sendVehicleFuel(
+        currentFuel: Int,
+        maxFuel: Int = 100,
+        isLowFuel: Boolean = currentFuel * 100 <= maxFuel.coerceAtLeast(1) * 15,
+    ) {
+        if (sessionActive && maxFuel > 0 && currentFuel in 0..maxFuel) {
+            sessionServer.sendSensorOil(currentFuel, maxFuel, isLowFuel)
+        }
+    }
+
+    @Suppress("MissingPermission")
+    fun getCurrentVehicleLocation(): Pair<Double, Double>? {
+        val hasFine = context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        val hasCoarse = context.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return null
+        return try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager ?: return null
+            val loc = (if (hasFine) lm.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER) else null)
+                ?: lm.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
+                ?: return null
+            if (com.lynkco.carlink.protocol.PoiDestinationParser.isValidLatLng(loc.latitude, loc.longitude)) {
+                loc.latitude to loc.longitude
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun sendNavigationDestination(name: String, address: String, latitude: Double, longitude: Double): Boolean {
@@ -2159,6 +2270,8 @@ class CarLinkManager(
         lastReportedGear = -1
         lastReportedSpeedKmh = -1
         lastReportedGpsTimeMs = 0L
+        lastReportedFuelKey = ""
+        lastReportedBatteryKey = ""
         lastGyroSentMs = 0L
         lastAccelSentMs = 0L
         mainHandler.post {
@@ -2186,9 +2299,13 @@ class CarLinkManager(
         2 -> true
         1 -> false
         else -> {
-            val mask = context.resources.configuration.uiMode and
-                android.content.res.Configuration.UI_MODE_NIGHT_MASK
-            mask == android.content.res.Configuration.UI_MODE_NIGHT_YES
+            // Auto mode: prefer 820A hardware light sensor (ISensor.SENSOR_TYPE_DAY_NIGHT = 2101248)
+            // when available, matching enhanced desktop AdaptapiDayNight priority.
+            clusterController?.getLatestTelemetry()?.hardwareNightMode ?: run {
+                val mask = context.resources.configuration.uiMode and
+                    android.content.res.Configuration.UI_MODE_NIGHT_MASK
+                mask == android.content.res.Configuration.UI_MODE_NIGHT_YES
+            }
         }
     }
 
@@ -2196,6 +2313,7 @@ class CarLinkManager(
     private fun reportVehicleSensorsOnce() {
         if (!sessionActive || !sessionServer.isSensorConnected()) return
 
+        val telemetry = clusterController?.getLatestTelemetry()
         val isNight = isNightModeActive()
         if (lastReportedNightMode != isNight) {
             lastReportedNightMode = isNight
@@ -2204,13 +2322,46 @@ class CarLinkManager(
             appendLog("SENSOR/CTRL TX dayNight=${if (isNight) "NIGHT" else "DAY"}")
         }
 
-        val telemetry = clusterController?.getLatestTelemetry()
         val speedKmh = telemetry?.speedKmh?.toInt()?.coerceIn(0, 260) ?: 0
-        val gear = if (speedKmh > 0) IccoaProto.GearState.DRIVE else IccoaProto.GearState.UNKNOWN
+        val gear = when (telemetry?.gearChar) {
+            'P' -> IccoaProto.GearState.PARK
+            'R' -> IccoaProto.GearState.REVERSE
+            'N' -> IccoaProto.GearState.NEUTRAL
+            'D' -> IccoaProto.GearState.DRIVE
+            else -> if (speedKmh > 0) IccoaProto.GearState.DRIVE else IccoaProto.GearState.UNKNOWN
+        }
         if (gear != lastReportedGear || kotlin.math.abs(speedKmh - lastReportedSpeedKmh) >= 2) {
             lastReportedGear = gear
             lastReportedSpeedKmh = speedKmh
             sessionServer.sendSensorGear(gearState = gear, speedKmh = speedKmh)
+        }
+
+        // Report real 820A fuel level (0.1L precision when tank capacity is known) + low-fuel warning
+        com.lynkco.carlink.cluster.VehicleEnergyMath.toUcarOilUnits(
+            percent = telemetry?.fuelPercent,
+            capacityLiters = telemetry?.fuelCapacityLiters,
+        )?.let { (curFuel, maxFuel) ->
+            val lowFuel = telemetry?.fuelLowWarn ?: ((telemetry?.fuelPercent ?: 100) in 1..15)
+            val key = "$curFuel/$maxFuel/$lowFuel"
+            if (key != lastReportedFuelKey) {
+                lastReportedFuelKey = key
+                sessionServer.sendSensorOil(currentFuel = curFuel, maxFuel = maxFuel, isLowFuel = lowFuel)
+                appendLog("SENSOR TX oil=$curFuel/$maxFuel (low=$lowFuel, pct=${telemetry?.fuelPercent}%)")
+            }
+        }
+
+        // Report real EV/PHEV traction battery SOC (0.1kWh when pack capacity is known)
+        com.lynkco.carlink.cluster.VehicleEnergyMath.toUcarBatteryUnits(
+            percent = telemetry?.evBatteryPercent,
+            capacityKwh = telemetry?.evBatteryCapacityKwh,
+        )?.let { (curPower, maxPower) ->
+            val lowPower = (telemetry?.evBatteryPercent ?: 100) in 1..20
+            val key = "$curPower/$maxPower/$lowPower"
+            if (key != lastReportedBatteryKey) {
+                lastReportedBatteryKey = key
+                sessionServer.sendSensorBattery(currentPower = curPower, maxPower = maxPower, isLowPower = lowPower)
+                appendLog("SENSOR TX battery=$curPower/$maxPower (low=$lowPower, soc=${telemetry?.evBatteryPercent}%)")
+            }
         }
 
         val hasFine = context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
@@ -2660,6 +2811,14 @@ class CarLinkManager(
             channelActiveAppId.clear()
             channelActiveAppPkg.clear()
         }
+        val clearedNotifications = synchronized(notificationsLock) {
+            val had = activePhoneNotifications.isNotEmpty()
+            activePhoneNotifications.clear()
+            had
+        }
+        if (clearedNotifications) {
+            FusionAppsProvider.notifyNotificationsUpdated(context, 0)
+        }
         resetIconFetchQueue()
         // Keep cached fusionApps across disconnects so quick reconnect & drawer retain app entries
         applySinkSurfaces()
@@ -2862,6 +3021,7 @@ class CarLinkManager(
         private val APP_LIST_EMPTY_RETRY_DELAYS_MS = longArrayOf(1_500L, 3_500L, 6_500L)
         private const val TAG = "LynkcoCarLink20"
         private const val MAX_LOG_LINES = 2000
+        private const val MAX_ACTIVE_NOTIFICATIONS = 12
         private const val SENSOR_REPORT_INTERVAL_MS = 2000L
         private const val INERTIAL_SENSOR_MIN_INTERVAL_MS = 200L
 

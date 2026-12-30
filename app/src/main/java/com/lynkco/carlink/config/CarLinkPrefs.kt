@@ -217,6 +217,69 @@ class CarLinkPrefs(context: Context) {
         get() = sp.getBoolean("parallel_carwith", false)
         set(value) = sp.edit().putBoolean("parallel_carwith", value).apply()
 
+    /** 常用导航目的地（含家/公司快捷槽位及收藏列表，供投屏菜单一键发送） */
+    fun getSavedDestinations(): List<com.lynkco.carlink.protocol.SavedPoiDestination> {
+        val raw = sp.getString(KEY_SAVED_POIS_JSON, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            val out = ArrayList<com.lynkco.carlink.protocol.SavedPoiDestination>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val lat = obj.optDouble("lat", Double.NaN)
+                val lng = obj.optDouble("lng", Double.NaN)
+                if (!com.lynkco.carlink.protocol.PoiDestinationParser.isValidLatLng(lat, lng)) continue
+                val name = obj.optString("name", "").trim().ifBlank { "导航目的地" }
+                val id = obj.optString("id", "").ifBlank { "${name}_$i" }
+                val addr = obj.optString("address", "").trim()
+                val slot = obj.optString("slot", "").trim()
+                out += com.lynkco.carlink.protocol.SavedPoiDestination(id, name, addr, lat, lng, slot)
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun upsertSavedDestination(poi: com.lynkco.carlink.protocol.SavedPoiDestination) {
+        val list = getSavedDestinations().toMutableList()
+        if (poi.slot.isNotBlank()) {
+            list.removeAll { it.slot == poi.slot }
+        }
+        list.removeAll { it.id == poi.id }
+        list.add(0, poi)
+        val trimmed = list.sortedBy {
+            when (it.slot) {
+                com.lynkco.carlink.protocol.PoiDestinationParser.SLOT_HOME -> 0
+                com.lynkco.carlink.protocol.PoiDestinationParser.SLOT_COMPANY -> 1
+                else -> 2
+            }
+        }.take(MAX_SAVED_POIS)
+        saveDestinationList(trimmed)
+    }
+
+    fun removeSavedDestination(id: String) {
+        val filtered = getSavedDestinations().filterNot { it.id == id }
+        saveDestinationList(filtered)
+    }
+
+    private fun saveDestinationList(list: List<com.lynkco.carlink.protocol.SavedPoiDestination>) {
+        val arr = org.json.JSONArray()
+        for (p in list) {
+            arr.put(
+                org.json.JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("address", p.address)
+                    put("lat", p.latitude)
+                    put("lng", p.longitude)
+                    put("slot", p.slot)
+                },
+            )
+        }
+        sp.edit().putString(KEY_SAVED_POIS_JSON, arr.toString()).apply()
+    }
+
     /** 低版本手机兼容模式：开启后 BLE 广播 1.0 且不声明 2.0 融合双流位（默认关闭，走 ICCOA 2.0/3.0） */
     var protocolCompat10: Boolean
         get() = sp.getBoolean(KEY_PROTOCOL_COMPAT_10, false)
@@ -338,6 +401,8 @@ class CarLinkPrefs(context: Context) {
         private const val KEY_CLUSTER_MANUAL_RES = "cluster_manual_res"
         private const val KEY_CLUSTER_MANUAL_FPS = "cluster_manual_fps"
         private const val KEY_CLUSTER_AUTO_TRIGGER = "cluster_auto_trigger"
+        private const val KEY_SAVED_POIS_JSON = "saved_pois_json"
+        private const val MAX_SAVED_POIS = 12
         private const val DE_PREFS_NAME = "lynkco_carlink_boot_de"
 
         /**

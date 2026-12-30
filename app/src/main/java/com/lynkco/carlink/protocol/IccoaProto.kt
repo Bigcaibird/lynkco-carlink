@@ -284,9 +284,12 @@ object IccoaProto {
             writeString(17, cfg.sdkVersion)
             writeInt32Force(18, cfg.workModes)
             writeBool(19, true) // isSupportPOINav
+            writeBool(20, true) // isSupportRotation
             writeBool(21, true) // isSupportHomeKey
             writeBool(22, true) // isSupportBackKey
             writeInt32(24, cfg.realDpi)
+            writeBool(26, true) // isSupportNotification
+            writeBool(115, true) // isSupportWindowRotation
         }.toByteArray()
     }
 

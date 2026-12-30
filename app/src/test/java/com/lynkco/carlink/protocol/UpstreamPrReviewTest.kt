@@ -191,4 +191,93 @@ class UpstreamPrReviewTest {
         val encodedDel = IccoaProto.encodeDeleteNotification(listOf(10, 20, 30))
         assertEquals(listOf(10, 20, 30), IccoaProto.decodeDeleteNotification(encodedDel))
     }
+
+    @Test
+    fun pr6EnhancedVehicleEnergyMathMatchesLynkco820aCalibration() {
+        // Real 820A calibration from enhanced desktop: capacityRaw=55263 (55.263L), fuelRaw=21000 -> 38%
+        val pct = com.lynkco.carlink.cluster.VehicleEnergyMath.fuelPercentFromSensor(21000f, 55263f)
+        assertEquals(38, pct)
+        val capL = com.lynkco.carlink.cluster.VehicleEnergyMath.capacityLiters(55263f)!!
+        assertEquals(55.263f, capL, 0.01f)
+        assertEquals(210 to 553, com.lynkco.carlink.cluster.VehicleEnergyMath.toUcarOilUnits(pct, capL))
+
+        // Boot placeholder raw=0f must be ignored (never emit fake 0%)
+        assertEquals(null, com.lynkco.carlink.cluster.VehicleEnergyMath.fuelPercentFromSensor(0f, 55263f))
+        assertEquals(null, com.lynkco.carlink.cluster.VehicleEnergyMath.fuelPercentFromSensor(-1f, 55263f))
+
+        // Unknown capacity falls back to percent/100
+        assertEquals(65, com.lynkco.carlink.cluster.VehicleEnergyMath.fuelPercentFromSensor(65f, 0f))
+        assertEquals(65 to 100, com.lynkco.carlink.cluster.VehicleEnergyMath.toUcarOilUnits(65, null))
+
+        // EV SOC + battery capacity in Wh -> 0.1kWh units
+        assertEquals(82, com.lynkco.carlink.cluster.VehicleEnergyMath.evBatteryPercentFromSensor(82.2f))
+        assertEquals(null, com.lynkco.carlink.cluster.VehicleEnergyMath.evBatteryPercentFromSensor(0f))
+        val kwh = com.lynkco.carlink.cluster.VehicleEnergyMath.evBatteryCapacityKwh(17800f)!!
+        assertEquals(17.8f, kwh, 0.01f)
+        assertEquals(146 to 178, com.lynkco.carlink.cluster.VehicleEnergyMath.toUcarBatteryUnits(82, kwh))
+
+        // Gear and hardware day/night events
+        assertEquals('D', com.lynkco.carlink.cluster.VehicleEnergyMath.gearCharFromEvent(com.lynkco.carlink.cluster.VehicleEnergyMath.GEAR_DRIVE))
+        assertEquals('R', com.lynkco.carlink.cluster.VehicleEnergyMath.gearCharFromEvent(com.lynkco.carlink.cluster.VehicleEnergyMath.GEAR_REVERSE))
+        assertEquals('P', com.lynkco.carlink.cluster.VehicleEnergyMath.gearCharFromSignal(4))
+        assertEquals(true, com.lynkco.carlink.cluster.VehicleEnergyMath.dayNightFromEvent(com.lynkco.carlink.cluster.VehicleEnergyMath.DAY_NIGHT_MODE_NIGHT))
+        assertEquals(false, com.lynkco.carlink.cluster.VehicleEnergyMath.dayNightFromEvent(com.lynkco.carlink.cluster.VehicleEnergyMath.DAY_NIGHT_MODE_DAY))
+    }
+
+    @Test
+    fun pr6PoiParserHandlesGeoUriAmapLinksAndSwappedChinaLngLat() {
+        val geo = PoiDestinationParser.parse("geo:0,0?q=30.2741,120.1551(西湖景区)")
+        assertNotNull(geo)
+        assertEquals("西湖景区", geo!!.name)
+        assertEquals(30.2741, geo.latitude, 1e-4)
+        assertEquals(120.1551, geo.longitude, 1e-4)
+
+        val amap = PoiDestinationParser.parse("https://uri.amap.com/marker?position=120.1551,30.2741&name=%E6%9D%AD%E5%B7%9E%E4%B8%9C%E7%AB%99")
+        assertNotNull(amap)
+        assertEquals("杭州东站", amap!!.name)
+        assertEquals(30.2741, amap.latitude, 1e-4)
+        assertEquals(120.1551, amap.longitude, 1e-4)
+
+        // Direct AMap "lng,lat" paste gets automatically corrected for China mainland coordinates
+        val swapped = PoiDestinationParser.parse("120.1551, 30.2741", explicitName = "公司")
+        assertNotNull(swapped)
+        assertTrue(swapped!!.swappedLngLat)
+        assertEquals("公司", swapped.name)
+        assertEquals(30.2741, swapped.latitude, 1e-4)
+        assertEquals(120.1551, swapped.longitude, 1e-4)
+
+        // Normal "lat,lng" stays intact
+        val normal = PoiDestinationParser.parse("30.2741, 120.1551", explicitName = "家")
+        assertNotNull(normal)
+        assertFalse(normal!!.swappedLngLat)
+        assertEquals(30.2741, normal.latitude, 1e-4)
+        assertEquals(120.1551, normal.longitude, 1e-4)
+
+        // Invalid input rejected
+        assertEquals(null, PoiDestinationParser.parse("not a coordinate"))
+        assertEquals(null, PoiDestinationParser.parse("95.0, 200.0"))
+    }
+
+    @Test
+    fun pr6UCarConfigAdvertisesNotificationAndRotationCapabilities() {
+        val cfg = IccoaProto.encodeGetUCarConfigResponse(
+            IccoaProto.CarConfigSpec(
+                carBrMac = byteArrayOf(1, 2, 3, 4, 5, 6),
+                screenWidth = 1920,
+                screenHeight = 1080,
+                dpi = 240,
+                videoWidth = 1920,
+                videoHeight = 1080,
+                fps = 60,
+                supportP2p = true,
+                supportSoftAp = true,
+                defaultChannel = 149,
+            ),
+        )
+        val byField = ProtoWire.readFields(cfg).associateBy { it.number }
+        assertEquals(1L, byField[19]?.varint)  // isSupportPOINav
+        assertEquals(1L, byField[20]?.varint)  // isSupportRotation
+        assertEquals(1L, byField[26]?.varint)  // isSupportNotification
+        assertEquals(1L, byField[115]?.varint) // isSupportWindowRotation
+    }
 }
